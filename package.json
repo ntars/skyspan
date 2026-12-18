@@ -1,0 +1,50 @@
+{
+  "name": "skyspan",
+  "version": "1.0.0",
+  "description": "SkySpan：以真实天体数据检验 AI 代码能力的太阳系可视化工程 — 零外部素材、全代码绘制，从 130 AU 连续缩放到地球球面地表；非天文查阅工具 | SkySpan: a solar-system visualization built to test AI coding capability — code-only, zero-asset, continuous zoom; not an astronomy lookup tool",
+  "homepage": "https://ntars.github.io/skyspan/",
+  "type": "module",
+  "license": "MIT",
+  "author": "Ntarstudio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ntars/skyspan.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ntars/skyspan/issues"
+  },
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "astronomy-engine": "^2.1.19",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "vite": "^6.0.0"
+  },
+  "keywords": [
+    "skyspan",
+    "threejs",
+    "webgl",
+    "pwa",
+    "procedural",
+    "vector",
+    "astronomy",
+    "visualization",
+    "zero-asset",
+    "offline",
+    "jpl",
+    "de440",
+    "kepler",
+    "simplex-noise",
+    "canvas2d",
+    "es-modules",
+    "mit-license",
+    "open-source",
+    "code-generated",
+    "ai-code-evaluation"
+  ]
+}

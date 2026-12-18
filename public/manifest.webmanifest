@@ -1,0 +1,14 @@
+{
+  "name": "SkySpan · 太阳系探索器",
+  "short_name": "SkySpan",
+  "description": "全代码绘制的太阳系可缩放探索器",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "background_color": "#05070d",
+  "theme_color": "#05070d",
+  "orientation": "any",
+  "icons": [
+    { "src": "./icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
