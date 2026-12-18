@@ -8,7 +8,7 @@
 
 **在线体验**：https://ntars.github.io/skyspan/（界面目前为简体中文）
 
-**仓库描述**：SkySpan：以真实天体数据检验 AI 代码能力的太阳系可视化工程——零外部素材、全代码绘制，从 130 AU 全景连续缩放到地球球面地表，可离线运行。非天文查阅工具。| SkySpan: a solar-system visualization built to test AI coding capability — zero-asset, code-only, zooming from a 130 AU overview to a spherical Earth surface, offline-ready. Not an astronomy lookup tool.
+**仓库描述**：SkySpan: a solar-system visualization built to test AI coding capability — zero-asset, code-only, zooming from a 130 AU overview to a spherical Earth surface, offline-ready. Not an astronomy lookup tool. | SkySpan：以真实天体数据检验 AI 代码能力的太阳系可视化工程——零外部素材、全代码绘制，从 130 AU 全景连续缩放到地球球面地表，可离线运行。非天文查阅工具。
 
 **话题标签**：`skyspan` `solar-system` `threejs` `webgl` `pwa` `procedural` `vector` `astronomy` `visualization` `zero-asset` `offline` `jpl` `de440` `kepler` `canvas2d` `es-modules` `mit-license` `open-source` `code-generated` `ai-code-evaluation`
 
