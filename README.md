@@ -8,7 +8,7 @@
 
 **Live demo**: https://ntars.github.io/skyspan/ (UI currently in Simplified Chinese)
 
-**Repository description**: SkySpan: a solar-system visualization built to test AI coding capability — zero-asset, code-only, zooming from a 130 AU overview to a spherical Earth surface, offline-ready. Not an astronomy lookup tool.
+**Repository Description**: Code-only solar-system visualization testing AI coding: 130 AU overview to Earth surface, zero assets, offline-ready. | 以真实天体数据检验 AI 代码能力的太阳系可视化工程——零素材、全代码，从 130 AU 全景连续缩放到地球球面地表，可离线运行。
 
 **Topics**: `skyspan` `solar-system` `threejs` `webgl` `pwa` `procedural` `vector` `astronomy` `visualization` `zero-asset` `offline` `jpl` `de440` `kepler` `canvas2d` `es-modules` `mit-license` `open-source` `code-generated` `ai-code-evaluation`
 
@@ -238,7 +238,7 @@ const res = await fetch('./de440s.bsp');
 console.log(await ephemeris.loadDE440(await res.arrayBuffer()));
 ```
 
-Rate limits / quotas: none. See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for details.
+Rate limits / quotas: none. See [docs/architecture.md](./docs/architecture.md) for details.
 
 ## Directory Structure
 
@@ -253,7 +253,7 @@ skyspan/
 │   ├── shaders/             # GLSL shaders (planets/sun/rings/starfield/comets/clouds/belts/noise)
 │   └── ui/                  # UI components and styles
 ├── public/                  # PWA manifest, Service Worker, SVG icon, .nojekyll
-├── docs/ARCHITECTURE.md     # Architecture notes
+├── docs/architecture.md     # Architecture notes
 ├── THIRD-PARTY.md           # Third-party and data-source declarations
 ├── LICENSE                  # MIT licence
 ├── README.md                # English documentation (this file)
@@ -361,7 +361,8 @@ Third-party components and data sources used by this project, with their licence
 
 ## Related Files
 
-- Architecture: [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
+- Architecture: [docs/architecture.md](./docs/architecture.md)
+- Naming: [docs/naming.md](./docs/naming.md) · Release and deployment: [docs/release.md](./docs/release.md)
 - Third-party notices: [THIRD-PARTY.md](./THIRD-PARTY.md)
 - Contributing: [CONTRIBUTING.md](./CONTRIBUTING.md)
 - Security: [SECURITY.md](./SECURITY.md)

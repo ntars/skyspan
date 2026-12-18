@@ -8,7 +8,7 @@
 
 **在线体验**：https://ntars.github.io/skyspan/（界面目前为简体中文）
 
-**仓库描述**：SkySpan: a solar-system visualization built to test AI coding capability — zero-asset, code-only, zooming from a 130 AU overview to a spherical Earth surface, offline-ready. Not an astronomy lookup tool. | SkySpan：以真实天体数据检验 AI 代码能力的太阳系可视化工程——零外部素材、全代码绘制，从 130 AU 全景连续缩放到地球球面地表，可离线运行。非天文查阅工具。
+**仓库描述**：Code-only solar-system visualization testing AI coding: 130 AU overview to Earth surface, zero assets, offline-ready. | 以真实天体数据检验 AI 代码能力的太阳系可视化工程——零素材、全代码，从 130 AU 全景连续缩放到地球球面地表，可离线运行。
 
 **话题标签**：`skyspan` `solar-system` `threejs` `webgl` `pwa` `procedural` `vector` `astronomy` `visualization` `zero-asset` `offline` `jpl` `de440` `kepler` `canvas2d` `es-modules` `mit-license` `open-source` `code-generated` `ai-code-evaluation`
 
@@ -235,7 +235,7 @@ const res = await fetch('./de440s.bsp');
 console.log(await ephemeris.loadDE440(await res.arrayBuffer()));
 ```
 
-限流与配额：无。详见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+限流与配额：无。详见 [docs/architecture.md](./docs/architecture.md)。
 
 ## 目录结构
 
@@ -250,7 +250,7 @@ skyspan/
 │   ├── shaders/             # GLSL 着色器（行星/太阳/行星环/星空/彗尾/噪声库）
 │   └── ui/                  # UI 组件与样式
 ├── public/                  # PWA 清单、Service Worker、SVG 图标、.nojekyll
-├── docs/ARCHITECTURE.md     # 架构说明
+├── docs/architecture.md     # 架构说明
 ├── THIRD-PARTY.md           # 第三方与素材声明
 ├── LICENSE                  # MIT 许可
 ├── README.md                # 英文文档
@@ -358,7 +358,8 @@ Copyright © 2026 Ntarstudio. Licensed under MIT.
 
 ## 相关文件
 
-- 架构说明：`docs/ARCHITECTURE.md`
+- 架构说明：`docs/architecture.md`
+- 命名规范：[`docs/naming.md`](./docs/naming.md) · 发布与部署：[`docs/release.md`](./docs/release.md)
 - 第三方声明：`THIRD-PARTY.md`
 - 贡献指南：`CONTRIBUTING.md`
 - 安全政策：`SECURITY.md`
