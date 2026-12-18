@@ -8,7 +8,7 @@
 
 **在线体验**：https://ntars.github.io/skyspan/
 
-**仓库描述**：SkySpan：以真实天体数据检验 AI 代码能力的太阳系可视化工程——零外部素材、全代码绘制，从 130 AU 全景连续缩放到地球球面地表，可离线运行。非天文查阅工具。 | SkySpan: a solar-system visualization built to test AI coding capability — zero-asset, code-only, zooming from a 130 AU overview to a spherical Earth surface, offline-ready. Not an astronomy lookup tool.
+**仓库描述**：SkySpan：以真实天体数据检验 AI 代码能力的太阳系可视化工程——零外部素材、全代码绘制，从 130 AU 全景连续缩放到地球球面地表，可离线运行。非天文查阅工具。| SkySpan: a solar-system visualization built to test AI coding capability — zero-asset, code-only, zooming from a 130 AU overview to a spherical Earth surface, offline-ready. Not an astronomy lookup tool.
 
 **话题标签**：`skyspan` `solar-system` `threejs` `webgl` `pwa` `procedural` `vector` `astronomy` `visualization` `zero-asset` `offline` `jpl` `de440` `kepler` `canvas2d` `es-modules` `mit-license` `open-source` `code-generated` `ai-code-evaluation`
 
@@ -18,7 +18,7 @@
 
 ## 项目简介
 
-大多数太阳系可视化依赖大量贴图与 3D 模型素材，体积庞大且难以离线。本项目反其道而行：**所有视觉元素——星空、行星表面、太阳等离子体、地球地图——全部由代码在运行时生成**，仓库不含任何图片、贴图、字体或模型文件。仅内嵌 JPL 轨道根数与简化海岸线等数值常量（属代码数据，非视觉素材）。
+大多数太阳系可视化依赖大量贴图与 3D 模型素材，体积庞大且难以离线。本项目反其道而行：**所有视觉元素——星空、行星表面、太阳等离子体、地球地图——全部由代码在运行时生成**，仓库除一枚应用图标 `public/icons/icon.svg` 外，不含任何位图、贴图、字体或模型文件。仅内嵌 JPL 轨道根数与简化海岸线等数值常量（属代码数据，非视觉素材）。
 
 核心思路是「尺度连续 + 维度不变」：以米为单位的相机距离横跨 13 个数量级，滚轮一次到底；接近地球时，地表细节由球面网格 + 离屏矢量纹理窗口贴合球体呈现——**从 130 AU 全景一直放大到百米级地表，地球始终是球体**，不会展开成 2D 平面地图。
 

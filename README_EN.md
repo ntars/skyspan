@@ -12,13 +12,13 @@
 
 **Topics**: `skyspan` `solar-system` `threejs` `webgl` `pwa` `procedural` `vector` `astronomy` `visualization` `zero-asset` `offline` `jpl` `de440` `kepler` `canvas2d` `es-modules` `mit-license` `open-source` `code-generated` `ai-code-evaluation`
 
-A skyspan visualization built to test AI coding capability: constrained by real orbital and geographic data and zero external assets, it zooms continuously from a full 130 AU overview down to Earth's surface, with real geography and elevation embedded as code constants and every body surface generated at runtime by GLSL shaders. **This is not an astronomy lookup tool** — it offers no object lookup, observation planning, star-chart search or educational Q&A, and is not a reference for teaching or research.
+A solar-system visualization built to test AI coding capability: constrained by real orbital and geographic data and zero external assets, it zooms continuously from a full 130 AU overview down to Earth's surface, with real geography and elevation embedded as code constants and every body surface generated at runtime by GLSL shaders. **This is not an astronomy lookup tool** — it offers no object lookup, observation planning, star-chart search or educational Q&A, and is not a reference for teaching or research.
 
 [Install](#install) · [Quick Start](#quick-start) · [Features](#key-features) · [Known Issues & Limitations](#known-issues--limitations) · [Roadmap](#roadmap) · [Related Files](#related-files) · [Contributing](#contributing)
 
 ## Overview
 
-Most solar system visualizations rely on large textures and 3D models, which are heavy and hard to run offline. This project does the opposite: **every visual element — starfield, planet surfaces, solar plasma, Earth map — is generated at runtime by code**. The repository contains no images, textures, fonts or model files. Only numerical data constants are embedded: orbital elements, a bright-star catalogue, Natural Earth 1:10m coastlines and the NOAA ETOPO1 0.25° global elevation grid, all encoded as code (not visual assets).
+Most solar system visualizations rely on large textures and 3D models, which are heavy and hard to run offline. This project does the opposite: **every visual element — starfield, planet surfaces, solar plasma, Earth map — is generated at runtime by code**. Apart from one application icon, `public/icons/icon.svg`, the repository contains no bitmaps, textures, fonts or model files. Only numerical data constants are embedded: orbital elements, a bright-star catalogue, Natural Earth 1:10m coastlines and the NOAA ETOPO1 0.25° global elevation grid, all encoded as code (not visual assets).
 
 The core idea is "continuous scale, invariant dimension": camera distance in metres spans 13 orders of magnitude on a single scroll; near Earth, surface detail is drawn as a **spherical mesh patch plus an off-screen vector texture window** hugging the globe — **from a 130 AU overview all the way down to metre-scale surface, Earth always remains a sphere** and never unfolds into a flat 2D map.
 
