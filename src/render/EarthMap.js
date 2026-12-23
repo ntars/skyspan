@@ -1,6 +1,7 @@
 // 地球 2D 矢量地图：Canvas 2D 渲染，纯矢量线条，无位图素材
-// 数据：Natural Earth 1:10m 陆地/湖泊/河流/冰川/建成区/公路（真实数据内嵌）+ ETOPO1 高程格网
-// 等距圆柱投影（Equirectangular），支持平移/缩放；海拔/云层/晨昏线为世界空间缓存图层
+// 数据：Natural Earth 1:10m 陆地/湖泊/河流/冰川/建成区/公路 + 0.1° 全球高程/水深格网（Mapzen/AWS Terrain Tiles 重采样，真实数据内嵌）
+// 等距圆柱投影（Equirectangular）；海拔世界图/视图补丁、云层、晨昏线为缓存图层。
+// 多边形掩膜用扫描线光栅化（raster.js），避免 Canvas2D 大面积 evenodd 填充在软件光栅化下的秒级开销。
 import { getLandPolygons, getLakePolygons, getRivers, decodeNightCities, getIcePolygons, getUrbanPolygons, getRoads, CITIES, FEATURE_LABELS } from '../data/coastlines.js';
 
 /** 多边形包围盒（按对象缓存，避免每帧重复扫描顶点） */
@@ -15,16 +16,17 @@ function polyBBox(poly) {
   }
   return (poly._bb = [mnLon, mxLon, mnLat, mxLat]);
 }
-import { elevationAt, elevationColor, elevationLabel, landElevation, oceanDepth, landFineDetail, seafloorDetail } from '../core/terrain.js';
+import { elevationAt, elevationColorLUT, elevationLabel, elevationWorldFast, landElevation, oceanDepth, landFineDetail, seafloorDetail } from '../core/terrain.js';
+import { rasterTypes } from './raster.js';
 import { subsolarPoint } from '../core/astro.js';
 import { helioPositionOf } from '../core/ephemeris.js';
 import { mulberry32 } from '../core/astro.js';
 
 const WORLD_W = 2048, WORLD_H = 1024;   // 世界缓存图层分辨率
-const DN_W = 512, DN_H = 256;           // 晨昏线缓存分辨率
+const DN_W = 1024, DN_H = 512;          // 晨昏线缓存分辨率（0.35°/px，暮光过渡更平滑）
 const MAJOR_CITIES = ['北京', '纽约', '伦敦', '东京', '巴黎', '悉尼', '开罗', '莫斯科'];
 const ELEV_VIEW_ZOOM = 4.2;    // 缩放超过此值时改用「视图自适应」高程渲染（避免放大世界缓存造成模糊）
-const PATCH_MAX_PX = 1500000;  // 视图补丁像素上限（约 1.5 M 像素，按窗口自适应分辨率）
+const PATCH_MAX_PX = 1800000;  // 视图补丁像素上限（按窗口自适应分辨率）
 
 export class EarthMap {
   constructor(canvas, layers = null, opts = {}) {
@@ -41,7 +43,34 @@ export class EarthMap {
     this._dnJd = null;           // 晨昏线缓存对应的时刻
     this.dpr = this.offscreen ? 1 : Math.min(devicePixelRatio, 2);
     this.w = 300; this.h = 150;
+    this._nc = null;                 // decodeNightCities 缓存（避免每次绘制重复解码）
+    this._ssJd = NaN; this._ss = null; // 当前帧太阳下点缓存
+    // ---- 高倍高程补丁：异步分帧任务（draft 0.35 档 / full 1 档），主线程每帧 ≤ ~7 ms ----
+    this.quality = 1;                // 期望档位（EarthDetail 每帧注入：交互 0.35 / 静止 1）
+    this._job = null;                // 正在分帧计算的补丁任务
+    this._elevPatch = null;          // 当前显示的补丁画布
+    this._elevMeta = null;           // { baseKey, q, lon, lat, zoom, scale, pw, ph, ms }
+    this._worldTypes = null;         // 世界栅格类型图缓存（0 海洋 / 1 陆地 / 2 湖泊 / 3 冰川 / 4 浮冰架）
+    this._patchAlt = null;           // 备用画布（后台绘制，完成后交换）
+    this._hsBuf = null;
+    this._patchDirty = false;        // 新补丁完成通知（EarthDetail 合成窗口纹理后清除）
+    this._dnBuiltAt = -1e9;
     if (!this.offscreen) this.resize();
+  }
+
+  /** 当前时刻太阳下点缓存（同一 jd 多次图层绘制只算一次星历） */
+  solarState(jd) {
+    if (this._ss && this._ssJd === jd) return this._ss;
+    const e = helioPositionOf('earth', jd);
+    const ss = subsolarPoint({ x: -e.x, y: -e.y, z: -e.z }, jd);
+    const latR = ss.lat * Math.PI / 180;
+    this._ssJd = jd;
+    this._ss = {
+      lon: ss.lon, lat: ss.lat,
+      lonS: ss.lon * Math.PI / 180, latS: latR,
+      sl: Math.sin(latR), cl: Math.cos(latR)
+    };
+    return this._ss;
   }
 
   layer(id) { return !this.layers || this.layers.get(id); }
@@ -77,11 +106,13 @@ export class EarthMap {
     return 111320 * Math.max(0.02, Math.cos(this.cam.lat * Math.PI / 180)) / pxPerDeg;
   }
 
-  /** 经纬度 -> 屏幕像素 */
+  /** 经纬度 -> 屏幕像素（经度差按 ±180° 归一，跨日界线窗口内城市/标注/灯光不丢失） */
   project(lon, lat) {
     const s = this.pxPerRad * Math.PI / 180;
+    let dLon = lon - this.cam.lon;
+    dLon = ((dLon + 540) % 360) - 180;
     return [
-      this.w / 2 + (lon - this.cam.lon) * s,
+      this.w / 2 + dLon * s,
       this.h / 2 - (lat - this.cam.lat) * s
     ];
   }
@@ -147,127 +178,77 @@ export class EarthMap {
 
   // ---------- 世界空间缓存图层 ----------
 
-  /** 陆地掩膜（evenodd 含湖泊洞） */
-  buildLandMask(w = WORLD_W, h = WORLD_H) {
-    const mask = document.createElement('canvas');
-    mask.width = w; mask.height = h;
-    const m = mask.getContext('2d', { willReadFrequently: true });
-    m.fillStyle = '#000'; m.fillRect(0, 0, w, h);
-    m.fillStyle = '#fff';
-    m.beginPath();
-    for (const poly of getLandPolygons()) {
-      const rings = [poly.outer, ...poly.holes];
-      for (const dx of [-w, 0, w]) {
-        for (const ring of rings) {
-          ring.forEach(([lon, lat], i) => {
-            const x = (lon + 180) / 360 * w + dx, y = (90 - lat) / 180 * h;
-            i ? m.lineTo(x, y) : m.moveTo(x, y);
-          });
-          m.closePath();
-        }
-      }
-    }
-    m.fill('evenodd');
-    // 内陆湖泊（蓝 = 湖泊；红通道 > 127 判定陆地，蓝通道 > 127 判定湖泊）
-    m.fillStyle = '#00f';
-    for (const poly of getLakePolygons()) {
-      const rings = [poly.outer, ...poly.holes];
-      let mn = 999, mx = -999;
-      for (const p of poly.outer) { if (p[0] < mn) mn = p[0]; if (p[0] > mx) mx = p[0]; }
-      const xMin = (mn + 180) / 360 * w, xMax = (mx + 180) / 360 * w;
-      for (const dx of [-w, 0, w]) {
-        if (xMax + dx < 0 || xMin + dx > w) continue;
-        m.beginPath();
-        for (const ring of rings) {
-          ring.forEach(([lon, lat], i) => {
-            const x = (lon + 180) / 360 * w + dx, y = (90 - lat) / 180 * h;
-            i ? m.lineTo(x, y) : m.moveTo(x, y);
-          });
-          m.closePath();
-        }
-        m.fill('evenodd');
-      }
-    }
-    // 冰面（绿 = 冰川/冰盖，青 = 浮冰架；红通道 > 127 判定无冰陆地，蓝通道 > 127 判定湖泊）
-    for (const ice of getIcePolygons()) {
-      const rings = [ice.outer, ...ice.holes];
-      let mn = 999, mx = -999;
-      for (const p of ice.outer) { if (p[0] < mn) mn = p[0]; if (p[0] > mx) mx = p[0]; }
-      const xMin = (mn + 180) / 360 * w, xMax = (mx + 180) / 360 * w;
-      m.fillStyle = ice.shelf ? '#0ff' : '#0f0';
-      for (const dx of [-w, 0, w]) {
-        if (xMax + dx < 0 || xMin + dx > w) continue;
-        m.beginPath();
-        for (const ring of rings) {
-          ring.forEach(([lon, lat], i) => {
-            const x = (lon + 180) / 360 * w + dx, y = (90 - lat) / 180 * h;
-            i ? m.lineTo(x, y) : m.moveTo(x, y);
-          });
-          m.closePath();
-        }
-        m.fill('evenodd');
-      }
-    }
-    return m.getImageData(0, 0, w, h).data;
+  /** 世界栅格类型图（扫描线光栅化，0 海洋 / 1 陆地 / 2 湖泊 / 3 冰川冰盖 / 4 浮冰架） */
+  buildWorldTypes(w = WORLD_W, h = WORLD_H) {
+    if (this._worldTypes && this._worldTypes.w === w && this._worldTypes.h === h) return this._worldTypes.types;
+    const types = new Uint8Array(w * h);
+    const ax = w / 360, bx = w / 2, ay = -h / 180, by = h / 2;
+    rasterTypes(types, w, h, getLandPolygons(), ax, bx, ay, by, 1, w);
+    rasterTypes(types, w, h, getLakePolygons(), ax, bx, ay, by, 2, w);
+    rasterTypes(types, w, h, getIcePolygons(), ax, bx, ay, by, (p) => (p.shelf ? 4 : 3), w);
+    this._worldTypes = { w, h, types };
+    return types;
   }
 
-  /** 海拔分层设色世界图（一次性生成，真实 ETOPO1 高程 + 山体阴影） */
+  /** 海拔分层设色世界图（一次性生成，真实 0.1° 高程 + 山体阴影；单遍采样、按类型设色） */
   buildElevationWorld() {
     if (this._elevWorld) return this._elevWorld;
     const w = WORLD_W, h = WORLD_H;
-    const md = this.buildLandMask(w, h);
-
+    const types = this.buildWorldTypes(w, h);
     const world = document.createElement('canvas');
     world.width = w; world.height = h;
     const c = world.getContext('2d');
     const img = c.createImageData(w, h);
     const d = img.data;
-    const hs = new Float32Array(w * h);   // 高程缓存（用于山体阴影）
+    const hs = new Float32Array(w * h);   // 带符号高程缓存（陆地/冰 ≥0，海洋 ≤0），兼作山体阴影
+    const lut = elevationColorLUT();
+    const landLut = lut.land, seaLut = lut.sea;
+    // 第一遍：逐像素快速高程采样（双线性 + 2 倍频程细节，与世界图 20 km/px 尺度匹配）
     for (let y = 0; y < h; y++) {
       const lat = 90 - (y + 0.5) / h * 180;
+      const row = y * w;
       for (let x = 0; x < w; x++) {
+        const tp = types[row + x];
+        if (tp === 2 || tp === 4) { hs[row + x] = 0; continue; }
         const lon = (x + 0.5) / w * 360 - 180;
-        const px = (y * w + x) * 4;
-        const rC = md[px], gC = md[px + 1], bC = md[px + 2];
-        const isLake = rC <= 127 && gC <= 127 && bC > 127;
-        const isShelf = rC <= 127 && gC > 127 && bC > 127;
-        const isIce = rC <= 127 && gC > 127 && bC <= 127;
-        const isLand = rC > 127 && !isLake;
-        hs[y * w + x] = (isLand || isIce) ? landElevation(lon, lat) : 0;
+        hs[row + x] = elevationWorldFast(lon, lat, tp);
       }
     }
+    // 第二遍：设色 + 山体阴影
     for (let y = 0; y < h; y++) {
-      const lat = 90 - (y + 0.5) / h * 180;
+      const row = y * w;
+      const ym = (y > 0 ? y - 1 : 0) * w, yp = (y < h - 1 ? y + 1 : h - 1) * w;
       for (let x = 0; x < w; x++) {
-        const lon = (x + 0.5) / w * 360 - 180;
-        const i = (y * w + x) * 4;
-        const rC = md[i], gC = md[i + 1], bC = md[i + 2];
-        const isLake = rC <= 127 && gC <= 127 && bC > 127;
-        const isShelf = rC <= 127 && gC > 127 && bC > 127;
-        const isIce = rC <= 127 && gC > 127 && bC <= 127;
-        const isLand = rC > 127 && !isLake;
-        let rgb; let shade = 1;
-        const xl = hs[y * w + Math.max(0, x - 1)];
-        const xr = hs[y * w + Math.min(w - 1, x + 1)];
-        const yu = hs[Math.max(0, y - 1) * w + x];
-        const yd = hs[Math.min(h - 1, y + 1) * w + x];
-        if (isLake) {
-          rgb = elevationColor(0, false);
-          rgb = [rgb[0] * 0.9 + 24, rgb[1] * 0.9 + 52, rgb[2] * 0.9 + 76];
-        } else if (isIce || isShelf) {
-          // 冰面：冰川/冰盖为亮白微蓝，浮冰架更偏蓝灰；保留山体阴影以呈现冰盖起伏
-          rgb = isShelf ? [212, 231, 243] : [229, 241, 250];
-          shade = Math.max(0.72, Math.min(1.18, 1 + ((xl - xr) + (yu - yd)) * 0.0009));
-        } else if (isLand) {
-          rgb = elevationColor(hs[y * w + x], true);
-          // 西北向山体阴影
-          shade = Math.max(0.58, Math.min(1.28, 1 + ((xl - xr) + (yu - yd)) * 0.0011));
+        const idx = row + x, i = idx * 4;
+        const tp = types[idx];
+        let cr, cg, cb, shade = 1;
+        if (tp === 2) {
+          cr = 24 + 0.9 * ((seaLut[0] >> 16) & 255);
+          cg = 52 + 0.9 * ((seaLut[0] >> 8) & 255);
+          cb = 76 + 0.9 * (seaLut[0] & 255);
         } else {
-          rgb = elevationColor(oceanDepth(lon, lat), false);
+          const h0 = hs[idx];
+          const xm = x > 0 ? idx - 1 : idx, xp = x < w - 1 ? idx + 1 : idx;
+          if (tp === 3 || tp === 4) {
+            const xl = hs[xm] > 0 ? hs[xm] : 0, xr = hs[xp] > 0 ? hs[xp] : 0;
+            const yu = hs[ym + x] > 0 ? hs[ym + x] : 0, yd = hs[yp + x] > 0 ? hs[yp + x] : 0;
+            cr = 229; cg = 241; cb = 250;
+            if (tp === 4) { cr = 212; cg = 231; cb = 243; }
+            shade = Math.max(0.72, Math.min(1.18, 1 + ((xl - xr) + (yu - yd)) * 0.0009));
+          } else if (tp === 1) {
+            const xl = hs[xm] > 0 ? hs[xm] : 0, xr = hs[xp] > 0 ? hs[xp] : 0;
+            const yu = hs[ym + x] > 0 ? hs[ym + x] : 0, yd = hs[yp + x] > 0 ? hs[yp + x] : 0;
+            const packed = landLut[h0 >= 6400 ? 6400 : (h0 <= 0 ? 0 : h0 | 0)];
+            cr = (packed >> 16) & 255; cg = (packed >> 8) & 255; cb = packed & 255;
+            shade = Math.max(0.58, Math.min(1.28, 1 + ((xl - xr) + (yu - yd)) * 0.0011));
+          } else {
+            const packed = seaLut[h0 <= -12000 ? 12000 : (h0 >= 0 ? 0 : (-h0) | 0)];
+            cr = (packed >> 16) & 255; cg = (packed >> 8) & 255; cb = packed & 255;
+          }
         }
-        d[i] = Math.min(255, rgb[0] * shade);
-        d[i + 1] = Math.min(255, rgb[1] * shade);
-        d[i + 2] = Math.min(255, rgb[2] * shade);
+        d[i] = Math.min(255, cr * shade);
+        d[i + 1] = Math.min(255, cg * shade);
+        d[i + 2] = Math.min(255, cb * shade);
         d[i + 3] = 255;
       }
     }
@@ -314,16 +295,19 @@ export class EarthMap {
    */
   buildDayNightWorld(jd) {
     if (this._dnWorld && this._dnJd !== null && Math.abs(jd - this._dnJd) < 0.005) return this._dnWorld;
+    // 仿真时间高速播放时限制重建频率（≥120 ms 一次），避免逐帧重算晨昏线造成卡顿
+    const nowMs = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    if (this._dnWorld && nowMs - this._dnBuiltAt < 120) return this._dnWorld;
+    this._dnBuiltAt = nowMs;
     const w = DN_W, h = DN_H;
-    const ss = subsolarPoint({ ...negV(helioPositionOf('earth', jd)) }, jd);
-    const lonS = ss.lon * Math.PI / 180, latS = ss.lat * Math.PI / 180;
+    const st = this.solarState(jd);
+    const lonS = st.lonS, sl = st.sl, cl = st.cl;
 
     const world = this._dnWorld || document.createElement('canvas');
     world.width = w; world.height = h;
     const c = world.getContext('2d');
     const img = c.createImageData(w, h);
     const d = img.data;
-    const cl = Math.cos(latS), sl = Math.sin(latS);
     for (let y = 0; y < h; y++) {
       const lat = 90 - (y + 0.5) / h * 180;
       const la = lat * Math.PI / 180;
@@ -333,11 +317,15 @@ export class EarthMap {
         const lon = (x + 0.5) / w * 360 - 180;
         const dLon = lon * Math.PI / 180 - lonS;
         const cosZ = cosZBase + cl * clat * Math.cos(dLon);   // 太阳高度角余弦
-        // 夜面：0°（晨昏线）→ -18°（天文暮光结束）渐变压暗
-        const night = Math.max(0, Math.min(1, (-cosZ) / 0.18));
-        const a = Math.pow(night, 0.8) * 0.62;
+        // 夜面压暗 + 晨昏线暮光带：太阳高度 -3°~-12° 之间偏暖橙，深夜为冷暗蓝
+        const night = cosZ < 0 ? Math.min(1, -cosZ / 0.30) : 0;
+        const twx = (cosZ + 0.055) / 0.075;
+        const tw = Math.exp(-twx * twx);   // 高斯暮光带（中心约太阳高度 -3°）
+        const a = Math.min(0.80, Math.pow(night, 0.72) * 0.66 + tw * 0.15);
         const i = (y * w + x) * 4;
-        d[i] = 4; d[i + 1] = 8; d[i + 2] = 22;
+        d[i] = 4 + tw * 208;
+        d[i + 1] = 8 + tw * 74;
+        d[i + 2] = 22 + tw * 22;
         d[i + 3] = Math.round(a * 255);
       }
     }
@@ -350,15 +338,14 @@ export class EarthMap {
   /** 夜面城市灯光（屏幕空间绘制，半径固定像素，避免高倍缩放下光晕被放大成整屏色块） */
   drawNightLights(ctx) {
     if (this.jd == null) return;
-    const ss = subsolarPoint({ ...negV(helioPositionOf('earth', this.jd)) }, this.jd);
-    const lonS = ss.lon * Math.PI / 180, latS = ss.lat * Math.PI / 180;
-    const sl = Math.sin(latS), cl = Math.cos(latS);
+    const st = this.solarState(this.jd);
+    const lonS = st.lonS, sl = st.sl, cl = st.cl;
     const z = this.cam.zoom;
-    // 低倍时城市光斑代表都市圈光晕；自 z>2.5 起快速收缩为点状光斑，同时随缩放提升点光源亮度（小半径光斑在暗底上加色叠加需要更高不透明度才可见）
-    const rGlow = Math.max(4.5, Math.min(40, 4.5 + z * 1.45));
-    const zk = z > 2.5 ? Math.pow(2.5 / z, 0.9) : 1;
-    const rMax = Math.max(4.5, rGlow * zk);
-    const aScale = z > 3 ? Math.min(1.8, Math.pow(z / 3, 0.28)) : 1;
+    // 低倍时城市光斑代表都市圈光晕；随缩放收缩为点状光斑（高倍下半径下限 1.4 px 保持锐利），并提升点亮度
+    const rGlow = Math.min(38, 4.2 + z * 1.3);
+    const zk = z > 2.5 ? Math.pow(2.5 / z, 0.95) : 1;
+    const rMax = Math.max(1.4, rGlow * zk);
+    const aScale = z > 3 ? Math.min(1.9, Math.pow(z / 3, 0.3)) : 1;
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     // 预渲染光晕贴图（替代每城每帧创建径向渐变，12000 城下每帧成本大幅下降）
@@ -374,7 +361,7 @@ export class EarthMap {
       sc.fillStyle = g;
       sc.fillRect(0, 0, 32, 32);
     }
-    const nc = decodeNightCities();
+    const nc = this._nc || (this._nc = decodeNightCities());
     const d2r = Math.PI / 180;
     for (let i = 0; i < nc.length; i += 3) {
       const lon = nc[i], lat = nc[i + 1], pw = nc[i + 2];
@@ -398,11 +385,11 @@ export class EarthMap {
   drawWorldLayer(ctx, img, alpha) {
     const s = this.pxPerRad * Math.PI / 180;      // px / deg
     const widthPx = 360 * s, heightPx = 180 * s;
-    const [, yTop] = this.project(0, 90);
+    const yTop = this.h / 2 - (90 - this.cam.lat) * s;
     const k0 = Math.floor((this.cam.lon - 180) / 360);
     ctx.globalAlpha = this.opacity * alpha;
     for (let k = k0 - 1; k <= k0 + 2; k++) {
-      const [xLeft] = this.project(-180 + 360 * k, 0);
+      const xLeft = (this.w / 2 + (-180 + 360 * k - this.cam.lon) * s);
       if (xLeft > this.w || xLeft + widthPx < 0) continue;
       ctx.drawImage(img, xLeft, yTop, widthPx, heightPx);
     }
@@ -459,243 +446,245 @@ export class EarthMap {
     ctx.globalAlpha = 1;
   }
 
-  // ---------- 视图自适应高程渲染（高倍缩放） ----------
-  /**
-   * 按当前视口逐像素重采样真实高程（ETOPO1 双三次 + 分形细节 + 山体阴影），
-   * 陆地/海洋边界用矢量多边形在补丁分辨率下光栅化，与海岸线严格对齐。
-   * 补丁按相机状态缓存；平移/缩放过程中的过渡帧按经纬偏移摆放旧补丁（节流 ~110ms）。
-   */
-  drawElevationView(ctx) {
-    // 分辨率按窗口自适应（上限约 1.5 M 像素），低倍时提升到 1.0~1.4 采样/像素，避免放大补丁发糊
-    const scale = Math.min(1.4, Math.sqrt(PATCH_MAX_PX / Math.max(1, this.w * this.h)));
-    const pw = Math.max(4, Math.ceil(this.w * scale));
-    const ph = Math.max(4, Math.ceil(this.h * scale));
-    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    const key = `${this.cam.lon.toFixed(4)}|${this.cam.lat.toFixed(4)}|${this.cam.zoom.toFixed(4)}|${pw}x${ph}`;
+  // ---------- 视图自适应高程渲染（高倍缩放，异步分帧） ----------
+  /** 当前补丁对应的相机/窗口键（固定窗口中心，因此平移不会触发重建） */
+  patchBaseKey() {
+    return `${this.cam.lon.toFixed(5)}|${this.cam.lat.toFixed(5)}|${this.cam.zoom.toFixed(5)}|${this.w}x${this.h}`;
+  }
+
+  /** 是否需要（升级）补丁：期望档位 vs 当前显示/正在构建 */
+  patchNeedsUpgrade() {
+    const baseKey = this.patchBaseKey();
+    const q = this.quality >= 0.99 ? 1 : 0.35;
     const meta = this._elevMeta;
-    const need = !meta || meta.key !== key;
-    if (need && (!meta || now - meta.built > 140 || Math.abs(Math.log(this.cam.zoom / meta.zoom)) > 0.22)) {
-      this.buildElevationPatch(pw, ph, scale);
+    if (meta && meta.baseKey === baseKey && meta.q >= q - 0.01) return false;
+    const wantQ = (meta && meta.baseKey === baseKey) ? q : 0.35;
+    const j = this._job;
+    if (j && j.baseKey === baseKey && j.q === wantQ) return false;
+    return true;
+  }
+
+  consumePatchDirty() { const d = this._patchDirty; this._patchDirty = false; return d; }
+
+  drawElevationView(ctx) {
+    const baseKey = this.patchBaseKey();
+    const qDes = this.quality >= 0.99 ? 1 : 0.35;
+    const meta = this._elevMeta;
+    const satisfied = meta && meta.baseKey === baseKey && meta.q >= qDes - 0.01;
+    if (!satisfied) {
+      // 新窗口首次先给 draft 档（快速出图），静止后再升级 full 档
+      const wantQ = (meta && meta.baseKey === baseKey) ? qDes : 0.35;
+      const j = this._job;
+      if (!j || j.baseKey !== baseKey || j.q !== wantQ) this.startPatchJob(baseKey, wantQ);
     }
     const m = this._elevMeta;
     if (!m || !this._elevPatch) return;
     const s = this.pxPerRad * Math.PI / 180;
-    const dx = (m.lon - this.cam.lon) * s * scale;
-    const dy = (this.cam.lat - m.lat) * s * scale;
+    const dx = (m.lon - this.cam.lon) * s * m.scale;
+    const dy = (this.cam.lat - m.lat) * s * m.scale;
     ctx.globalAlpha = this.opacity * 0.86;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(this._elevPatch, dx, dy, pw / scale, ph / scale);
+    ctx.drawImage(this._elevPatch, dx, dy, m.pw / m.scale, m.ph / m.scale);
     ctx.globalAlpha = this.opacity;
   }
 
-  buildElevationPatch(pw, ph, scale) {
-    const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    // 1) 矢量陆地掩膜（补丁分辨率，evenodd 含湖泊洞 + 环绕副本）
-    if (!this._elevMask) this._elevMask = document.createElement('canvas');
-    const mask = this._elevMask;
-    mask.width = pw; mask.height = ph;
-    const mc = mask.getContext('2d', { willReadFrequently: true });
-    mc.setTransform(1, 0, 0, 1, 0, 0);
-    mc.fillStyle = '#000'; mc.fillRect(0, 0, pw, ph);
-    mc.setTransform(scale, 0, 0, scale, 0, 0);
-    const s = this.pxPerRad * Math.PI / 180;
-    const halfLon = (this.w / 2) / s + 180;
-    const latTop = this.cam.lat + (this.h / 2) / s + 0.5;
-    const latBot = this.cam.lat - (this.h / 2) / s - 0.5;
-    mc.fillStyle = '#fff';
-    for (const land of getLandPolygons()) {
-      const bb = polyBBox(land);
-      for (let off = -360; off <= 360; off += 360) {
-        if (bb[1] + off < this.cam.lon - halfLon || bb[0] + off > this.cam.lon + halfLon) continue;
-        mc.beginPath();
-        for (const ring of [land.outer, ...land.holes]) {
-          ring.forEach(([lon, lat], i) => {
-            const x = this.w / 2 + (lon + off - this.cam.lon) * s;
-            const y = this.h / 2 - (lat - this.cam.lat) * s;
-            i ? mc.lineTo(x, y) : mc.moveTo(x, y);
-          });
-          mc.closePath();
-        }
-        mc.fill('evenodd');
-      }
-    }
-    mc.fillStyle = '#00f';
-    for (const lake of getLakePolygons()) {
-      const lbb = polyBBox(lake);
-      for (let off = -360; off <= 360; off += 360) {
-        if (lbb[1] + off < this.cam.lon - halfLon || lbb[0] + off > this.cam.lon + halfLon) continue;
-        mc.beginPath();
-        for (const ring of [lake.outer, ...lake.holes]) {
-          ring.forEach(([lon, lat], i) => {
-            const x = this.w / 2 + (lon + off - this.cam.lon) * s;
-            const y = this.h / 2 - (lat - this.cam.lat) * s;
-            i ? mc.lineTo(x, y) : mc.moveTo(x, y);
-          });
-          mc.closePath();
-        }
-        mc.fill('evenodd');
-      }
-    }
-    // 冰面掩膜（绿 = 冰川/冰盖，青 = 浮冰架）
-    for (const ice of getIcePolygons()) {
-      const bb = polyBBox(ice);
-      if (bb[3] < latBot || bb[2] > latTop) continue;
-      mc.fillStyle = ice.shelf ? '#0ff' : '#0f0';
-      for (let off = -360; off <= 360; off += 360) {
-        if (bb[1] + off < this.cam.lon - halfLon || bb[0] + off > this.cam.lon + halfLon) continue;
-        mc.beginPath();
-        for (const ring of [ice.outer, ...ice.holes]) {
-          ring.forEach(([lon, lat], i) => {
-            const x = this.w / 2 + (lon + off - this.cam.lon) * s;
-            const y = this.h / 2 - (lat - this.cam.lat) * s;
-            i ? mc.lineTo(x, y) : mc.moveTo(x, y);
-          });
-          mc.closePath();
-        }
-        mc.fill('evenodd');
-      }
-    }
-    const md = mc.getImageData(0, 0, pw, ph).data;
+  /** 建立补丁任务：同步只做矢量掩膜（快），逐像素高程采样/设色由 stepPatch 分帧完成 */
+  startPatchJob(baseKey, q) {
+    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const budget = PATCH_MAX_PX * (q < 0.99 ? 0.35 : 1);
+    const scale = Math.min(1.4, Math.sqrt(budget / Math.max(1, this.w * this.h)));
+    const pw = Math.max(4, Math.ceil(this.w * scale));
+    const ph = Math.max(4, Math.ceil(this.h * scale));
 
-    // 2) 逐像素真实高程采样（双三次格网 + 细节噪声 + 高倍细部地形）
-    const hs = new Float32Array(pw * ph);
-    const cellDeg = 1 / (s * scale);
-    for (let y = 0; y < ph; y++) {
-      const lat = this.cam.lat - ((y + 0.5) / scale - this.h / 2) / s;
-      const laOk = Math.max(-89.99, Math.min(89.99, lat));
-      // 当前补丁像素对应的地面米数（随纬度余弦收缩）
-      const mpp = cellDeg * 111320 * Math.max(0.02, Math.cos(laOk * Math.PI / 180));
-      for (let x = 0; x < pw; x++) {
-        const lonRaw = this.cam.lon + ((x + 0.5) / scale - this.w / 2) / s;
-        const lon = ((lonRaw + 540) % 360) - 180;
-        const mp4 = (y * pw + x) * 4;
-        const rC = md[mp4], gC = md[mp4 + 1], bC = md[mp4 + 2];
-        const isLake = rC <= 127 && gC <= 127 && bC > 127;
-        const isShelf = rC <= 127 && gC > 127 && bC > 127;
-        const isIce = rC <= 127 && gC > 127 && bC <= 127;
-        const isLand = rC > 127 && !isLake;
-        if (isLake) {
-          hs[y * pw + x] = 0;
-        } else if (isShelf) {
-          hs[y * pw + x] = 0;                    // 浮冰架：海平面上，表面近乎平坦
-        } else if (isIce) {
-          // 冰盖/冰川：保留真实冰面高程与少量细部起伏（冰流纹理被真实高程坡度调制）
-          const base = landElevation(lon, laOk);
-          hs[y * pw + x] = base + landFineDetail(lon, laOk, base, mpp) * 0.28;
-        } else if (isLand) {
-          const base = landElevation(lon, laOk);
-          hs[y * pw + x] = base + landFineDetail(lon, laOk, base, mpp);
-        } else {
-          const base = oceanDepth(lon, laOk);
-          hs[y * pw + x] = base + seafloorDetail(lon, laOk, base, mpp);
-        }
-      }
-    }
+    // 1) 矢量陆海/湖泊/冰面类型图（扫描线光栅化，补丁分辨率；含湖泊洞与经度环绕副本）
+    const types = new Uint8Array(pw * ph);
+    const s = this.pxPerRad * Math.PI / 180;      // 屏幕 px / 度
+    const k = s * scale;                          // 补丁 px / 度
+    const ax = k, bx = (this.w / 2 - this.cam.lon * s) * scale;
+    const ay = -k, by = (this.h / 2 + this.cam.lat * s) * scale;
+    rasterTypes(types, pw, ph, getLandPolygons(), ax, bx, ay, by, 1, 360 * k);
+    rasterTypes(types, pw, ph, getLakePolygons(), ax, bx, ay, by, 2, 360 * k);
+    rasterTypes(types, pw, ph, getIcePolygons(), ax, bx, ay, by, (p) => (p.shelf ? 4 : 3), 360 * k);
 
-    // 3) 分层设色 + 山体阴影（按真实坡度，与像素尺度无关）+ 裸岩/雪线 + 极地冰盖
-    if (!this._elevPatch) this._elevPatch = document.createElement('canvas');
-    const patch = this._elevPatch;
-    patch.width = pw; patch.height = ph;
-    const pc = patch.getContext('2d');
+    let alt = this._patchAlt;
+    if (!alt) alt = this._patchAlt = document.createElement('canvas');
+    alt.width = pw; alt.height = ph;
+    const pc = alt.getContext('2d');
     const img = pc.createImageData(pw, ph);
-    const d = img.data;
+    let hs = this._hsBuf;
+    if (!hs || hs.length < pw * ph) hs = this._hsBuf = new Float32Array(pw * ph);
+
+    this._job = {
+      baseKey, q, lon: this.cam.lon, lat: this.cam.lat, zoom: this.cam.zoom,
+      pw, ph, scale, types, hs, img, alt, pc,
+      phase: 0, row: 0, t0: now
+    };
+  }
+
+  /** 每帧推进补丁任务（App.loop 调用）：时间片内完成若干行，全部完成后交换补丁并置脏 */
+  stepPatch(budgetMs = 7) {
+    const j = this._job;
+    if (!j) return;
+    const pnow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const t0 = pnow();
+    const pw = j.pw, ph = j.ph, scale = j.scale, types = j.types, hs = j.hs, d = j.img.data;
+    const s = this.pxPerRad * Math.PI / 180;
     const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
     const smooth = (a, b, v) => { const t = clamp01((v - a) / (b - a)); return t * t * (3 - 2 * t); };
-    for (let y = 0; y < ph; y++) {
-      const lat = this.cam.lat - ((y + 0.5) / scale - this.h / 2) / s;
-      const laRad = lat * Math.PI / 180;
-      const rowMpp = cellDeg * 111320 * Math.max(0.02, Math.cos(laRad));
-      const polar = Math.max(0, Math.min(1, (Math.abs(lat) - 66) / 12));
-      // 雪线：低纬约 5500 m，随纬度升高按 110 m/° 下降（46° 约 3200 m、60° 约 1700 m）
-      const absLat = Math.abs(lat);
-      const snowline = absLat <= 25 ? 5500 : Math.max(0, 5500 - (absLat - 25) * 110);
-      for (let x = 0; x < pw; x++) {
-        const i = (y * pw + x) * 4;
-        const rC = md[i], gC = md[i + 1], bC = md[i + 2];
-        const isLake = rC <= 127 && gC <= 127 && bC > 127;
-        const isShelf = rC <= 127 && gC > 127 && bC > 127;
-        const isIce = rC <= 127 && gC > 127 && bC <= 127;
-        const isLand = rC > 127 && !isLake;
-        let rgb; let shade = 1;
-        const h = hs[y * pw + x];
-        const xm = x > 0 ? x - 1 : 0, xp = x < pw - 1 ? x + 1 : pw - 1;
-        const ym = y > 0 ? y - 1 : 0, yp = y < ph - 1 ? y + 1 : ph - 1;
-        const xl = hs[y * pw + xm], xr = hs[y * pw + xp];
-        const yu = hs[ym * pw + x], yd = hs[yp * pw + x];
-        // 坡度（无量纲，m/m，x 向东、y 向南）
-        const gx = (xr - xl) / (2 * rowMpp);
-        const gy = (yd - yu) / (2 * rowMpp);
-        const slope = Math.hypot(gx, gy);
-        if (isLake) {
-          rgb = elevationColor(0, false);
-          rgb = [rgb[0] * 0.9 + 24, rgb[1] * 0.9 + 52, rgb[2] * 0.9 + 76];
-        } else if (isIce || isShelf) {
-          // 冰面：冰川/冰盖呈亮白微蓝，浮冰架偏蓝灰；光照与沟谷遮蔽减半，陡坡处透出淡蓝冰裂隙
-          const illum = -(gx + gy) * 0.34;
-          const curv = (xl + xr + yu + yd - 4 * h) / (4 * rowMpp);
-          shade = 1 + Math.max(-0.24, Math.min(0.26, illum)) + Math.max(-0.08, Math.min(0.07, curv * 0.3));
-          shade = Math.max(0.72, Math.min(1.22, shade));
-          const b0 = isShelf ? [212, 232, 244] : [232, 243, 251];
-          const crev = isShelf ? 0 : smooth(0.35, 1.3, slope) * 0.5;
-          rgb = [b0[0] + (150 - b0[0]) * crev, b0[1] + (196 - b0[1]) * crev, b0[2] + (229 - b0[2]) * crev];
-          // 低海拔冰缘（消融带）略偏灰蓝
-          const edge = isShelf ? 0 : (1 - smooth(0, 700, h)) * 0.35;
-          if (edge > 0.01) {
-            rgb = [rgb[0] + (196 - rgb[0]) * edge, rgb[1] + (212 - rgb[1]) * edge, rgb[2] + (222 - rgb[2]) * edge];
+
+    // ---- 阶段 0：逐像素真实高程采样（双三次格网 + 细节噪声，按类型分支） ----
+    if (j.phase === 0) {
+      const cellDeg = 1 / (s * scale);
+      while (j.row < ph) {
+        const y = j.row;
+        const lat = this.cam.lat - ((y + 0.5) / scale - this.h / 2) / s;
+        const laOk = Math.max(-89.99, Math.min(89.99, lat));
+        const mpp = cellDeg * 111320 * Math.max(0.02, Math.cos(laOk * Math.PI / 180));
+        const base = y * pw;
+        for (let x = 0; x < pw; x++) {
+          const lonRaw = this.cam.lon + ((x + 0.5) / scale - this.w / 2) / s;
+          const lon = ((lonRaw + 540) % 360) - 180;
+          const tp = types[base + x];
+          if (tp === 2 || tp === 4) {
+            hs[base + x] = 0;                       // 湖泊 / 浮冰架：海平面
+          } else if (tp === 3) {
+            const b = landElevation(lon, laOk);
+            hs[base + x] = b + landFineDetail(lon, laOk, b, mpp) * 0.28;
+          } else if (tp === 1) {
+            const b = landElevation(lon, laOk);
+            hs[base + x] = b + landFineDetail(lon, laOk, b, mpp);
+          } else {
+            const b = oceanDepth(lon, laOk);
+            hs[base + x] = b + seafloorDetail(lon, laOk, b, mpp);
           }
-        } else if (isLand) {
-          rgb = elevationColor(h, true);
-          // 西北向照明 + 沟谷环境遮蔽（凹处压暗、山脊提亮）
-          const illum = -(gx + gy) * 0.72;
-          const curv = (xl + xr + yu + yd - 4 * h) / (4 * rowMpp);
-          shade = 1 + Math.max(-0.42, Math.min(0.46, illum)) + Math.max(-0.12, Math.min(0.10, curv * 0.5));
-          shade = Math.max(0.52, Math.min(1.40, shade));
-          // 裸岩：很陡的坡面（约 30° 以上）植被难以附着，向岩灰色轻微过渡
-          const rock = smooth(0.58, 1.6, slope) * 0.58;
-          if (rock > 0.01) {
-            const rr = Math.min(206, 116 + h * 0.016);
-            const rg = Math.min(196, 108 + h * 0.014);
-            const rb = Math.min(186, 98 + h * 0.012);
-            rgb = [
-              rgb[0] + (rr - rgb[0]) * rock,
-              rgb[1] + (rg - rgb[1]) * rock,
-              rgb[2] + (rb - rgb[2]) * rock
-            ];
-          }
-          // 雪线：只覆盖雪线以上的山脊与平缓面，陡崖不易积雪
-          if (h > snowline - 120) {
-            const snow = clamp01((h - snowline) / 260) * (1 - 0.75 * smooth(0.9, 1.8, slope)) * 0.86;
-            if (snow > 0.01) {
-              rgb = [
-                rgb[0] + (246 - rgb[0]) * snow,
-                rgb[1] + (249 - rgb[1]) * snow,
-                rgb[2] + (253 - rgb[2]) * snow
-              ];
-            }
-          }
-          if (polar > 0) {
-            const w = polar * 0.88;
-            rgb = [rgb[0] + (238 - rgb[0]) * w, rgb[1] + (243 - rgb[1]) * w, rgb[2] + (250 - rgb[2]) * w];
-          }
-        } else {
-          rgb = elevationColor(h, false);
-          // 海底地形阴影：极弱的方向光照，保留水深设色为主
-          shade = Math.max(0.84, Math.min(1.16, 1 - (gx + gy) * 0.32));
         }
-        d[i] = Math.min(255, rgb[0] * shade);
-        d[i + 1] = Math.min(255, rgb[1] * shade);
-        d[i + 2] = Math.min(255, rgb[2] * shade);
-        d[i + 3] = 255;
+        j.row++;
+        if (pnow() - t0 >= budgetMs) return;
       }
+      j.phase = 1; j.row = 0;
     }
-    pc.putImageData(img, 0, 0);
-    this._elevMeta = {
-      key: `${this.cam.lon.toFixed(4)}|${this.cam.lat.toFixed(4)}|${this.cam.zoom.toFixed(4)}|${pw}x${ph}`,
-      lon: this.cam.lon, lat: this.cam.lat, zoom: this.cam.zoom,
-      built: (typeof performance !== 'undefined' ? performance.now() : Date.now()),
-      ms: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0
-    };
+
+    // ---- 阶段 1：分层设色 + 山体阴影 + 裸岩/雪线 + 冰川/冰盖 ----
+    if (j.phase === 1) {
+      const cellDeg = 1 / (s * scale);
+      const lut = elevationColorLUT();
+      const landLut = lut.land, seaLut = lut.sea;
+      const LAKE_R = 51, LAKE_G = 131, LAKE_B = 202;
+      while (j.row < ph) {
+        const y = j.row;
+        const lat = this.cam.lat - ((y + 0.5) / scale - this.h / 2) / s;
+        const laRad = lat * Math.PI / 180;
+        const rowMpp = cellDeg * 111320 * Math.max(0.02, Math.cos(laRad));
+        const polar = Math.max(0, Math.min(1, (Math.abs(lat) - 66) / 12));
+        const absLat = Math.abs(lat);
+        // 雪线：低纬约 5500 m，随纬度升高按 110 m/° 下降（46° 约 3200 m、60° 约 1700 m）
+        const snowline = absLat <= 25 ? 5500 : Math.max(0, 5500 - (absLat - 25) * 110);
+        const base = y * pw;
+        for (let x = 0; x < pw; x++) {
+          const i = (base + x) * 4;
+          const tp = types[base + x];
+          let cr, cg, cb; let shade = 1;
+          const h = hs[base + x];
+          const xm = x > 0 ? x - 1 : 0, xp = x < pw - 1 ? x + 1 : pw - 1;
+          const ym = y > 0 ? y - 1 : 0, yp = y < ph - 1 ? y + 1 : ph - 1;
+          const xl = hs[base + xm], xr = hs[base + xp];
+          const yu = hs[ym * pw + x], yd = hs[yp * pw + x];
+          // 坡度（无量纲，m/m，x 向东、y 向南）
+          const gx = (xr - xl) / (2 * rowMpp);
+          const gy = (yd - yu) / (2 * rowMpp);
+          const slope = Math.sqrt(gx * gx + gy * gy);
+          if (tp === 2) {
+            cr = LAKE_R; cg = LAKE_G; cb = LAKE_B;
+          } else if (tp === 3 || tp === 4) {
+            const curv = (xl + xr + yu + yd - 4 * h) / (4 * rowMpp);
+            const sun = clamp01(0.5 - (gx + gy) * 1.8 + curv * 0.95);
+            const sr = 158 + 97 * sun, sg = 180 + 74 * sun, sb = 214 + 38 * sun;
+            if (tp === 4) {
+              // 浮冰架：偏蓝灰的平坦冰面，陡坎处透出淡蓝冰裂隙
+              shade = 1 + Math.max(-0.2, Math.min(0.22, -(gx + gy) * 0.34)) + Math.max(-0.08, Math.min(0.07, curv * 0.3));
+              shade = Math.max(0.74, Math.min(1.2, shade));
+              const crev = smooth(0.25, 1.1, slope) * 0.45;
+              cr = 212 + (150 - 212) * crev; cg = 232 + (196 - 232) * crev; cb = 244 + (229 - 244) * crev;
+            } else {
+              // 冰川/冰盖：按真实高程与坡度决定冰雪覆盖——高纬冰盖与极高海拔为冰雪，
+              // 冰川末端、冰缘与陡崖露出裸岩；冰雪面按坡度做强烈明暗（受光暖白、背阴冷蓝）
+              const lc = landLut[h <= 0 ? 0 : h >= 6400 ? 6400 : h | 0];
+              let lr = (lc >> 16) & 255, lg = (lc >> 8) & 255, lb = lc & 255;
+              const rock = smooth(0.58, 1.6, slope) * 0.58;
+              if (rock > 0.01) {
+                lr += (Math.min(206, 116 + h * 0.016) - lr) * rock;
+                lg += (Math.min(196, 108 + h * 0.014) - lg) * rock;
+                lb += (Math.min(186, 98 + h * 0.012) - lb) * rock;
+              }
+              const cover = Math.max(smooth(60, 68, absLat), smooth(1800, 3600, h)) * (1 - 0.5 * smooth(1.0, 2.2, slope));
+              const crev = smooth(0.55, 1.5, slope) * 0.35;
+              const ir = sr + (150 - sr) * crev, ig = sg + (196 - sg) * crev, ib = sb + (229 - sb) * crev;
+              cr = lr + (ir - lr) * cover; cg = lg + (ig - lg) * cover; cb = lb + (ib - lb) * cover;
+              shade = 1 + Math.max(-0.34, Math.min(0.36, -(gx + gy) * 0.85)) + Math.max(-0.1, Math.min(0.09, curv * 0.6));
+              shade = Math.max(0.62, Math.min(1.3, shade));
+            }
+          } else if (tp === 1) {
+            const lc = landLut[h <= 0 ? 0 : h >= 6400 ? 6400 : h | 0];
+            cr = (lc >> 16) & 255; cg = (lc >> 8) & 255; cb = lc & 255;
+            // 西北向照明 + 沟谷环境遮蔽（凹处压暗、山脊提亮）
+            const illum = -(gx + gy) * 1.15;
+            const curv = (xl + xr + yu + yd - 4 * h) / (4 * rowMpp);
+            shade = 1 + Math.max(-0.44, Math.min(0.48, illum)) + Math.max(-0.15, Math.min(0.13, curv * 0.85));
+            shade = Math.max(0.5, Math.min(1.42, shade));
+            // 裸岩：很陡的坡面（约 30° 以上）植被难以附着，向岩灰色轻微过渡
+            const rock = smooth(0.58, 1.6, slope) * 0.58;
+            if (rock > 0.01) {
+              const rr = Math.min(206, 116 + h * 0.016);
+              const rg = Math.min(196, 108 + h * 0.014);
+              const rb = Math.min(186, 98 + h * 0.012);
+              cr += (rr - cr) * rock; cg += (rg - cg) * rock; cb += (rb - cb) * rock;
+            }
+            // 雪线：只覆盖雪线以上的山脊与平缓面；阴坡（冬半球偏北坡）雪线更低，阳坡更高
+            const aspect = Math.max(-1, Math.min(1, -gy * 3.2)) * (lat >= 0 ? -1 : 1);
+            const snowH = snowline + aspect * 420;
+            if (h > snowH - 180) {
+              // 宽过渡带（约 900 m）+ 坡度抑制，避免细部起伏把雪线撕成锯齿状噪点
+              const snow = smooth(snowH - 180, snowH + 720, h) * (1 - 0.72 * smooth(0.95, 2.2, slope));
+              if (snow > 0.01) {
+                // 积雪自身的光照响应：受光暖白、背阴冷蓝（雪面高反照率，明暗对比强于裸地）
+                const sun = clamp01(0.5 - (gx + gy) * 1.9 + curv * 0.95);
+                const sr = 158 + 97 * sun, sg = 180 + 74 * sun, sb = 214 + 38 * sun;
+                const sw = snow * 0.94;
+                cr += (sr - cr) * sw; cg += (sg - cg) * sw; cb += (sb - cb) * sw;
+              }
+            }
+            if (polar > 0) {
+              const w = polar * 0.88;
+              cr += (238 - cr) * w; cg += (243 - cg) * w; cb += (250 - cb) * w;
+            }
+          } else {
+            const sc = seaLut[h >= 0 ? 0 : h <= -12000 ? 12000 : (-h) | 0];
+            cr = (sc >> 16) & 255; cg = (sc >> 8) & 255; cb = sc & 255;
+            // 海底地形阴影：极弱的方向光照，保留水深设色为主
+            shade = Math.max(0.84, Math.min(1.16, 1 - (gx + gy) * 0.32));
+          }
+          d[i] = cr * shade;
+          d[i + 1] = cg * shade;
+          d[i + 2] = cb * shade;
+          d[i + 3] = 255;
+        }
+        j.row++;
+        if (pnow() - t0 >= budgetMs) return;
+      }
+      // 完成：写入备用画布并交换为当前补丁
+      j.pc.putImageData(j.img, 0, 0);
+      const old = this._elevPatch;
+      this._elevPatch = j.alt;
+      this._patchAlt = old;
+      this._elevMeta = {
+        key: `${j.baseKey}|q${j.q}`, baseKey: j.baseKey, q: j.q,
+        lon: j.lon, lat: j.lat, zoom: j.zoom, scale: j.scale, pw: j.pw, ph: j.ph,
+        ms: pnow() - j.t0
+      };
+      this._job = null;
+      this._patchDirty = true;
+    }
   }
 
   /** 真实河流（Natural Earth 1:10m 中心线）：按缩放自适应线宽与透明度，高倍下可见真实河曲 */
@@ -788,9 +777,8 @@ export class EarthMap {
     const dnOn = this.layer('dayNight') && this.jd != null;
     let sl = 0, cl = 0, lonS = 0;
     if (dnOn) {
-      const ss = subsolarPoint({ ...negV(helioPositionOf('earth', this.jd)) }, this.jd);
-      lonS = ss.lon * Math.PI / 180;
-      sl = Math.sin(ss.lat * Math.PI / 180); cl = Math.cos(ss.lat * Math.PI / 180);
+      const st = this.solarState(this.jd);
+      lonS = st.lonS; sl = st.sl; cl = st.cl;
     }
     const fade = Math.min(1, (z - 10) / 14);
     const baseW = z < 30 ? 0.55 : z < 100 ? 0.85 : 1.1;
@@ -845,9 +833,8 @@ export class EarthMap {
     const dnOn = this.layer('dayNight') && this.jd != null;
     let sl = 0, cl = 0, lonS = 0;
     if (dnOn) {
-      const ss = subsolarPoint({ ...negV(helioPositionOf('earth', this.jd)) }, this.jd);
-      lonS = ss.lon * Math.PI / 180;
-      sl = Math.sin(ss.lat * Math.PI / 180); cl = Math.cos(ss.lat * Math.PI / 180);
+      const st = this.solarState(this.jd);
+      lonS = st.lonS; sl = st.sl; cl = st.cl;
     }
     const fade = Math.min(1, (z - 5) / 5);
     const minPx = 1.8 / fade;
@@ -860,9 +847,10 @@ export class EarthMap {
       const wpx = (bb[1] - bb[0]) * s, hpx = (bb[3] - bb[2]) * s;
       if (wpx < minPx && hpx < minPx) continue;
       const night = dnOn ? this.nightAt((bb[0] + bb[1]) / 2, (bb[2] + bb[3]) / 2, lonS, sl, cl) : 0;
-      // 夜面：暖色灯光面（越深夜越亮，屏幕面积越大越亮）；昼面：浅灰建成区覆盖
+      // 夜面：暖色灯光面（越深夜越亮，屏幕面积越大越亮）；高倍时压薄成片色块，让位给点状城市灯光
+      const zThin = z > 8 ? Math.max(0.14, Math.pow(12 / z, 0.55)) : 1;
       const sizeBoost = Math.min(1, 0.5 + Math.sqrt(wpx * hpx) / 26);
-      const warmA = Math.min(0.72, (0.10 + 0.42 * night) * fade * sizeBoost);
+      const warmA = Math.min(0.72, (0.06 + 0.38 * night) * fade * sizeBoost * zThin);
       const dayA = 0.17 * fade * (1 - night);
       ctx.fillStyle = night >= 0.35
         ? `rgba(255,198,124,${warmA})`
@@ -899,7 +887,7 @@ export class EarthMap {
     ctx.strokeStyle = 'rgba(120,170,220,0.12)';
     ctx.beginPath();
     const lonStart = Math.ceil(lonMin / step) * step;
-    const lonEnd = Math.min(180, lonMax);
+    const lonEnd = lonMax;
     for (let lon = lonStart; lon <= lonEnd; lon += step) {
       const [x] = this.project(lon, 0);
       ctx.moveTo(x, 0); ctx.lineTo(x, this.h);
@@ -956,23 +944,18 @@ export class EarthMap {
       if ((lbb[1] - lbb[0]) * s < 0.35 && (lbb[3] - lbb[2]) * s < 0.35) continue;
       for (let off = -360; off <= 360; off += 360) {
         if (lbb[1] + off < this.cam.lon - halfLon || lbb[0] + off > this.cam.lon + halfLon) continue;
-        const rings = [lake.outer, ...lake.holes];
-        const dec = (ring) => {
-          const out = [];
+        ctx.beginPath();
+        for (const ring of [lake.outer, ...lake.holes]) {
           let lx = 1e9, ly = 1e9;
-          for (let i = 0; i < ring.length; i++) {
-            const [lon, lat] = ring[i];
-            const x = (lon + off - this.cam.lon) * s + this.w / 2;
-            const y = this.h / 2 - (lat - this.cam.lat) * s;
-            if (i === 0 || Math.abs(x - lx) + Math.abs(y - ly) >= 0.6 || i === ring.length - 1) {
-              out.push([x, y]); lx = x; ly = y;
+          let pen = false;
+          for (let k = 0; k < ring.length; k++) {
+            const x = (ring[k][0] + off - this.cam.lon) * s + this.w / 2;
+            const y = this.h / 2 - (ring[k][1] - this.cam.lat) * s;
+            if (!pen) { ctx.moveTo(x, y); lx = x; ly = y; pen = true; }
+            else if (Math.abs(x - lx) + Math.abs(y - ly) >= 0.6 || k === ring.length - 1) {
+              ctx.lineTo(x, y); lx = x; ly = y;
             }
           }
-          return out;
-        };
-        ctx.beginPath();
-        for (const ring of rings) {
-          dec(ring).forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
           ctx.closePath();
         }
         ctx.fillStyle = elevOn ? 'rgba(26,74,104,0.55)' : 'rgba(22,66,96,0.92)';
@@ -985,28 +968,21 @@ export class EarthMap {
   }
 
   drawLandmass(ctx, land, off, z) {
-    // 按屏幕像素抽稀：视场远时跳过投影距离 < 0.8px 的点（大幅降低每帧路径成本）
+    // 按屏幕像素抽稀：视场远时跳过投影距离 < 0.9px 的点（直接写入路径，避免逐环分配数组）
     const s = this.pxPerRad * Math.PI / 180;
     const minPx = z > 60 ? 0.25 : z > 12 ? 0.5 : 0.9;
-    const decimate = (ring) => {
-      const out = [];
-      let lx = 1e9, ly = 1e9;
-      for (let i = 0; i < ring.length; i++) {
-        const [lon, lat] = ring[i];
-        const x = (lon + off - this.cam.lon) * s + this.w / 2;
-        const y = this.h / 2 - (lat - this.cam.lat) * s;
-        if (i === 0 || Math.abs(x - lx) + Math.abs(y - ly) >= minPx || i === ring.length - 1) {
-          out.push([x, y]);
-          lx = x; ly = y;
-        }
-      }
-      return out;
-    };
-
     ctx.beginPath();
     for (const ring of [land.outer, ...land.holes]) {
-      const pts = decimate(ring);
-      pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      let lx = 1e9, ly = 1e9, pen = false;
+      for (let i = 0; i < ring.length; i++) {
+        const lon = ring[i][0], lat = ring[i][1];
+        const x = (lon + off - this.cam.lon) * s + this.w / 2;
+        const y = this.h / 2 - (lat - this.cam.lat) * s;
+        if (!pen) { ctx.moveTo(x, y); lx = x; ly = y; pen = true; }
+        else if (Math.abs(x - lx) + Math.abs(y - ly) >= minPx || i === ring.length - 1) {
+          ctx.lineTo(x, y); lx = x; ly = y;
+        }
+      }
       ctx.closePath();
     }
     const elevOn = this.layer('elevation');
@@ -1086,8 +1062,9 @@ export class EarthMap {
     if (!this.mouse || !this.layer('elevation')) return;
     const [lon, lat] = this.unproject(this.mouse.x, this.mouse.y);
     if (lat < -90 || lat > 90) return;
-    const { elevation, lake } = elevationAt(lon, lat);
-    const text = `${elevationLabel(elevation, lake)} · ${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(((lon + 540) % 360) - 180).toFixed(2)}°${lon >= 0 ? 'E' : 'W'}`;
+    const lonN = ((lon + 540) % 360) - 180;
+    const { elevation, lake } = elevationAt(lonN, lat);
+    const text = `${elevationLabel(elevation, lake)} · ${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lonN).toFixed(2)}°${lonN >= 0 ? 'E' : 'W'}`;
     ctx.font = '11px ui-monospace,SFMono-Regular,Menlo,monospace';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
@@ -1113,6 +1090,3 @@ export class EarthMap {
     ctx.closePath();
   }
 }
-
-// 求负向量（小工具，避免依赖 THREE）
-function negV(v) { return v ? { x: -v.x, y: -v.y, z: -v.z } : { x: 1, y: 0, z: 0 }; }

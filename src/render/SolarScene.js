@@ -7,7 +7,8 @@ import {
 } from '../data/bodies.js';
 import { getStars, bvToRGB } from '../data/stars.js';
 import { AU, DEG, J2000 } from '../data/constants.js';
-import { orbitPosition, sampleOrbit, mulberry32, raDecToVec, rotationAngle, eclipticToThree, gastRad } from '../core/astro.js';
+import { orbitPosition, sampleOrbit, mulberry32, raDecToVec, rotationAngle, eclipticToThree } from '../core/astro.js';
+import { earthQuat } from '../core/orientation.js';
 import { ephemeris, moonGeocentric } from '../core/ephemeris.js';
 import { iauOrientation, hasIAU } from '../core/rotation.js';
 import {
@@ -55,11 +56,16 @@ export class SolarScene {
     this.startTime = performance.now();
 
     this.bodies = new Map();       // id -> rec
-    this.orbitLines = [];          // { line, body }
-    this.moonOrbitLines = [];      // { line, body }
+    this.orbitLines = [];          // { line, body, base }
+    this.moonOrbitLines = [];      // { line, body, base }
+    this.focusOrbit = 'sun';       // 当前聚焦天体：其轨道线平滑高亮
     // 近地相机相对渲染：场景整体平移 -cameraWorldPos，使近地顶点坐标保持在小量级（float32 精度）
     this.sceneShift = null;
     this._sunPos = new THREE.Vector3();
+    this._tmp = new THREE.Vector3();
+    this._tmpQ = new THREE.Quaternion();
+    this._tmpV = new THREE.Vector3();
+    this._tailDir = new THREE.Vector3(0, -1, 0);
 
     // 默认 1x1 黑色纹理（非贴图材质共用，避免 sampler 未绑定）
     this._blankTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
@@ -183,9 +189,9 @@ export class SolarScene {
     for (const body of all) {
       const root = new THREE.Group();
       const rec = { body, root };
-      // 转轴倾角（地轴在 J2000 赤道系中即 +Y，不再额外倾斜）
+      // 转轴倾角：有 IAU 模型的天体由 tilt 四元数指向真实极轴；地球用完整 IAU 2006/2000B 定向
       const tilt = new THREE.Group();
-      const iau = hasIAU(body.id);
+      const iau = hasIAU(body.id) || body.id === 'earth';
       if (!iau) tilt.rotation.z = (body.tilt || 0) * DEG;
       root.add(tilt);
 
@@ -257,7 +263,8 @@ export class SolarScene {
                 uColor: { value: new THREE.Color(colHex) },
                 uCamPos: { value: new THREE.Vector3() },
                 uPower: { value: power },
-                uGain: { value: gain }
+                uGain: { value: gain },
+                uTime: { value: 0 }
               },
               transparent: true,
               depthWrite: false,
@@ -336,11 +343,12 @@ export class SolarScene {
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(pts, 3));
       const line = new THREE.Line(g, new THREE.LineBasicMaterial({
-        color: moon.color, transparent: true, opacity: 0.28
+        color: moon.color, transparent: true, opacity: 0.28,
+        blending: THREE.AdditiveBlending, depthWrite: false
       }));
       line.visible = false;
       this.scene.add(line);
-      this.moonOrbitLines.push({ line, body: moon });
+      this.moonOrbitLines.push({ line, body: moon, base: 0.28 });
     }
   }
 
@@ -395,25 +403,25 @@ export class SolarScene {
       const pts = sampleOrbit(body, N);
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(pts, 3));
+      const base = body.type === 'planet' ? 0.30 : body.type === 'comet' ? 0.20 : 0.18;
       const line = new THREE.Line(g, new THREE.LineBasicMaterial({
         color: body.color, transparent: true,
-        opacity: body.type === 'planet' ? 0.30 : body.type === 'comet' ? 0.20 : 0.18
+        opacity: base, blending: THREE.AdditiveBlending, depthWrite: false
       }));
       line.userData.bodyId = body.id;
       line.userData.kind = body.type;
       this.scene.add(line);
-      this.orbitLines.push({ line, body });
+      this.orbitLines.push({ line, body, base });
       const rec = this.bodies.get(body.id);
       if (rec) rec.orbitLine = line;
     }
   }
 
   /** 每帧更新天体位置、自转、着色器 uniform */
-  update(jd, cameraPos) {
+  update(jd, cameraPos, dt = 1 / 60) {
     const t = (performance.now() - this.startTime) / 1000;
-    const tmp = new THREE.Vector3();
-    const tmpQ = new THREE.Quaternion();
-    const tmpV = new THREE.Vector3();
+    const tmp = this._tmp, tmpQ = this._tmpQ, tmpV = this._tmpV;
+    const easeK = 1 - Math.exp(-dt * 7.5);
 
     for (const [id, rec] of this.bodies) {
       const { root, body, mat, mesh } = rec;
@@ -429,7 +437,10 @@ export class SolarScene {
               parent.root.position.z + m.vec.z
             );
             rec.moonData = m;
-            mesh.rotation.y = -m.lon + Math.PI;   // 潮汐锁定：近面朝地球
+            // IAU WGCCRE 2015 月球定向：真实极轴 + 含 E1–E13 天平动项的本初子午线角
+            const o = iauOrientation('moon', jd);
+            tmpV.set(o.x, o.y, o.z);
+            mesh.quaternion.setFromUnitVectors(UP, tmpV).multiply(tmpQ.setFromAxisAngle(UP, o.w));
           } else {
             // 其余卫星：在母星真实赤道面内按周期运动，倾角相对母星赤道
             const th = ((jd - J2000) / body.period) * Math.PI * 2 + (body.phase || 0);
@@ -461,8 +472,9 @@ export class SolarScene {
         root.position.set(v.x, v.y, v.z);
         if (rec.iau) {
           if (id === 'earth') {
-            // 地球：真恒星时 GAST 自转（含章动分点差），晨昏线/昼夜与真实时刻一致
-            mesh.rotation.y = -gastRad(jd);
+            // 地球：IAU 2006/2000B 岁差章动 + 真恒星时（含 UT1-UTC），与地表模式/太阳下点完全一致
+            rec.tilt.quaternion.copy(earthQuat(jd));
+            mesh.rotation.y = 0;
           } else {
             // 行星/冥王星：IAU 真实极轴指向 + 本初子午线角 W（含逆向自转）
             const o = iauOrientation(id, jd);
@@ -481,7 +493,7 @@ export class SolarScene {
           tail.visible = active;
           if (active) {
             const dir = tmp.set(v.x, v.y, v.z).normalize();
-            tail.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+            tail.quaternion.setFromUnitVectors(this._tailDir, dir);
             const len = AU * 0.28 * Math.min(2.2, Math.pow(1.6 / rAU, 1.3));
             tail.scale.set(len * 0.06, len, len * 0.06);
             tail.material.uniforms.uColor.value.setHex(body.color).multiplyScalar(Math.min(1, 1.4 / rAU));
@@ -521,19 +533,41 @@ export class SolarScene {
       if (parent) line.position.copy(parent.root.position);
     }
 
-    // 日冕光晕相机位置
+    // 聚焦高亮：当前聚焦天体轨道线平滑提亮，其余轨道线略压暗
+    const focusId = this.focusOrbit;
+    const focusParent = this.bodies.get(focusId);
+    const focusParentId = focusParent && focusParent.isMoon ? focusParent.body.parent : focusId;
+    for (const { line, body, base } of this.orbitLines) {
+      const target = body.id === focusParentId ? Math.min(0.92, base * 3.0) : base * 0.78;
+      const cur = line.material.opacity;
+      line.material.opacity = cur + (target - cur) * easeK;
+    }
+    for (const { line, body, base } of this.moonOrbitLines) {
+      const target = (body.id === focusId || body.parent === focusId) ? Math.min(0.9, base * 2.4) : base * 0.85;
+      const cur = line.material.opacity;
+      line.material.opacity = cur + (target - cur) * easeK;
+    }
+
+    // 日冕光晕相机位置与脉动时间
     const sunRec = this.bodies.get('sun');
     if (sunRec) {
       sunRec.root.traverse(o => {
         if (o.material && o.material.uniforms && o.material.uniforms.uPower) {
           o.material.uniforms.uCamPos.value.copy(cameraPos);
+          if (o.material.uniforms.uTime) o.material.uniforms.uTime.value = t;
         }
       });
     }
 
-    // 星空球跟随相机（视差无穷远）
+    // 星空球跟随相机（视差无穷远），并按远平面动态缩放：
+    // 近地模式下星空落在远平面内可见天空；远景模式下星空位于所有可见天体之后，避免叠加遮挡
     this.stars.position.copy(cameraPos);
+    const starR = Math.max(1e7, this.camera.far * 0.82);
+    this.stars.scale.setScalar(starR / 1e12);
   }
+
+  /** 设置聚焦天体（用于轨道线高亮动画），须为场景中存在的 id */
+  setFocus(id) { this.focusOrbit = id; }
 
   /** 取天体世界坐标 */
   getWorldPosition(id, target = new THREE.Vector3()) {

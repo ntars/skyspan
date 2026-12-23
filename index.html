@@ -8,8 +8,44 @@
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <title>SkySpan · 检验 AI 代码能力的太阳系工程</title>
+  <style>
+    /* 启动过渡层：脚本构建地球纹理/星表期间避免空白闪烁 */
+    #boot {
+      position: fixed; inset: 0; z-index: 100;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+      background: radial-gradient(120% 90% at 50% 42%, #0b1426 0%, #05070d 62%, #03050a 100%);
+      color: #e9f1fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      transition: opacity .55s ease, visibility .55s ease;
+    }
+    #boot.done { opacity: 0; visibility: hidden; pointer-events: none; }
+    #boot .b-orbit { position: relative; width: 74px; height: 74px; }
+    #boot .b-core {
+      position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
+      border-radius: 50%; background: #ffc66b; box-shadow: 0 0 22px rgba(255, 198, 107, .75);
+    }
+    #boot .b-ring {
+      position: absolute; inset: 0; border-radius: 50%;
+      border: 1.5px solid rgba(148, 190, 240, .18); border-top-color: #6db8ff;
+      animation: b-spin 1.6s linear infinite;
+      transform: rotate(-24deg) scaleY(.52);
+    }
+    #boot .b-ring.two { inset: 10px; border-top-color: rgba(255, 198, 107, .9); animation-duration: 2.4s; animation-direction: reverse; }
+    #boot h1 { font-size: 15px; font-weight: 700; letter-spacing: .28em; margin: 0; }
+    #boot h1 em { font-style: normal; color: #ffc66b; }
+    #boot p { margin: 0; font-size: 10.5px; letter-spacing: .16em; color: #7f95b0; }
+    #boot .b-bar { width: 168px; height: 2px; overflow: hidden; border-radius: 2px; background: rgba(148, 190, 240, .12); }
+    #boot .b-bar i { display: block; width: 40%; height: 100%; border-radius: 2px; background: linear-gradient(90deg, transparent, #6db8ff, #ffc66b, transparent); animation: b-slide 1.15s ease-in-out infinite; }
+    @keyframes b-spin { to { transform: rotate(336deg) scaleY(.52); } }
+    @keyframes b-slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(260%); } }
+  </style>
 </head>
 <body>
+  <div id="boot" aria-hidden="true">
+    <div class="b-orbit"><i class="b-ring"></i><i class="b-ring two"></i><i class="b-core"></i></div>
+    <h1>SKY<em>SPAN</em></h1>
+    <div class="b-bar"><i></i></div>
+    <p>正在生成真实地球纹理与星表</p>
+  </div>
   <div id="app">
     <canvas id="scene"></canvas>
     <div id="ui-root"></div>

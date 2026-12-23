@@ -1,5 +1,5 @@
 // Service Worker：离线可用。导航请求走网络优先（保证发版后立即更新），静态资源缓存优先 + 后台刷新
-const CACHE = 'skyspan-v1';
+const CACHE = 'skyspan-v2';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon.svg'];
 
 self.addEventListener('install', (e) => {

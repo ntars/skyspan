@@ -1,114 +1,36 @@
 // 代码生成地球 3D 纹理（等距圆柱投影）：
-//   地表：真实海岸线（NE 10m）+ NE 湖泊 + 冰川/冰架 + ETOPO1 0.25° 高程设色 + 山体阴影（4096×2048 逐像素采样）
+//   地表：真实海岸线（NE 10m）+ NE 湖泊 + 冰川/冰架 + 0.1° 高程设色 + 山体阴影（4096×2048 逐像素采样）
 //   夜灯：GeoNames 12000 城真实人口权重 + NE 建成区轮廓 + 程序化聚落分布（供夜面城市灯光着色）
 // 运行期用 Canvas 绘制并上传为 WebGL 纹理 —— 无任何外部图片素材。
 //
 // 性能要点：4096×2048 = 8.4M 像素，因此
-//   1) 双三次插值拆成「经向预重采样 + 纬向 4 抽头」两次可分离计算，逐像素不再做边界判断与 16 抽头插值；
-//   2) 细节噪声按纹理实际可分辨的最高频率截断到 3 个倍频程（更高倍频程在 0.088°/px 下已欠采样）；
-//   3) 分层设色改用 1 m 分辨率查表，避免逐像素临时数组分配。
+//   1) 多边形掩膜改用扫描线光栅化（raster.js），避免 Canvas2D evenodd 大面积路径填充的秒级耗时；
+//   2) 双三次插值拆成「经向预重采样 + 纬向 4 抽头」两次可分离计算，逐像素不再做边界判断与 16 抽头插值；
+//   3) 海洋不叠细节噪声（海面设色只用真实水深），陆地细节噪声截断到 2 个倍频程（更高倍频程在 0.088°/px 下已欠采样）；
+//   4) 分层设色改用 1 m 分辨率查表，避免逐像素临时数组分配。
 import * as THREE from 'three';
 import { getLandPolygons, getLakePolygons, getRivers, decodeNightCities, getIcePolygons, getUrbanPolygons, CITIES } from '../data/coastlines.js';
 import { landElevation, elevationDetail, elevationColorLUT, elevGrid } from '../core/terrain.js';
 import { ELEV_W, ELEV_H, ELEV_LAT0, ELEV_LON0, ELEV_DEG } from '../data/elevation.js';
 import { mulberry32 } from '../core/astro.js';
+import { rasterTypes } from './raster.js';
 
 const LOW_W = 1024, LOW_H = 512;
 const TEX_W = 4096, TEX_H = 2048;
 const LIGHT_W = 2048, LIGHT_H = 1024;
 
-function traceRings(ctx, poly, w, h) {
-  const rings = [poly.outer, ...poly.holes];
-  // 经度已按 ±360° 展开：仅当多边形超出 [-180,180] 时才补绘环绕副本，
-  // 避免对 404k 点做 3 倍无谓光栅化（绝大多数多边形只有一个副本）。
-  const outer = poly.outer;
-  let minLon = Infinity, maxLon = -Infinity;
-  for (let i = 0; i < outer.length; i++) {
-    const lo = outer[i][0];
-    if (lo < minLon) minLon = lo;
-    if (lo > maxLon) maxLon = lo;
-  }
-  const offs = [0];
-  if (maxLon > 180) offs.push(-w);
-  if (minLon < -180) offs.push(w);
-  for (const dx of offs) {
-    for (const ring of rings) {
-      ring.forEach(([lon, lat], i) => {
-        const x = (lon + 180) / 360 * w + dx;
-        const y = (90 - lat) / 180 * h;
-        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-      });
-      ctx.closePath();
-    }
-  }
-}
-
-/** 陆地掩膜（含湖泊洞，evenodd） */
-function buildMaskCanvas(w, h) {
-  const mask = document.createElement('canvas');
-  mask.width = w; mask.height = h;
-  const ctx = mask.getContext('2d', { willReadFrequently: true });
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, w, h);
-  ctx.fillStyle = '#fff';
-  ctx.beginPath();
-  for (const poly of getLandPolygons()) traceRings(ctx, poly, w, h);
-  ctx.fill('evenodd');
-  // 内陆湖泊（NE 10m lakes）：红色 = 湖泊，白色 = 陆地，黑色 = 海洋
-  ctx.fillStyle = '#f00';
-  for (const poly of getLakePolygons()) {
-    let minLon = Infinity, maxLon = -Infinity;
-    for (let i = 0; i < poly.outer.length; i++) {
-      const lo = poly.outer[i][0];
-      if (lo < minLon) minLon = lo;
-      if (lo > maxLon) maxLon = lo;
-    }
-    const offs = [0];
-    if (maxLon > 180) offs.push(-w);
-    if (minLon < -180) offs.push(w);
-    for (const dx of offs) {
-      ctx.beginPath();
-      for (const ring of [poly.outer, ...poly.holes]) {
-        ring.forEach(([lon, lat], i) => {
-          const x = (lon + 180) / 360 * w + dx;
-          const y = (90 - lat) / 180 * h;
-          i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-        });
-        ctx.closePath();
-      }
-      ctx.fill('evenodd');
-    }
-  }
-  // 冰面（NE 10m glaciated_areas + antarctic_ice_shelves）：绿 = 冰川/冰盖，青 = 浮冰架
-  for (const poly of getIcePolygons()) {
-    let minLon = Infinity, maxLon = -Infinity;
-    for (let i = 0; i < poly.outer.length; i++) {
-      const lo = poly.outer[i][0];
-      if (lo < minLon) minLon = lo;
-      if (lo > maxLon) maxLon = lo;
-    }
-    const offs = [0];
-    if (maxLon > 180) offs.push(-w);
-    if (minLon < -180) offs.push(w);
-    ctx.fillStyle = poly.shelf ? '#0ff' : '#0f0';
-    for (const dx of offs) {
-      ctx.beginPath();
-      for (const ring of [poly.outer, ...poly.holes]) {
-        ring.forEach(([lon, lat], i) => {
-          const x = (lon + 180) / 360 * w + dx;
-          const y = (90 - lat) / 180 * h;
-          i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-        });
-        ctx.closePath();
-      }
-      ctx.fill('evenodd');
-    }
-  }
-  return mask;
+/** 类型图：0 海洋 / 1 陆地 / 2 内陆湖泊 / 3 冰川冰盖 / 4 浮冰架（扫描线 evenodd，含湖泊洞与经度环绕） */
+function buildMaskTypes(w, h) {
+  const types = new Uint8Array(w * h);
+  const ax = w / 360, bx = w / 2, ay = -h / 180, by = h / 2;
+  rasterTypes(types, w, h, getLandPolygons(), ax, bx, ay, by, 1, w);
+  rasterTypes(types, w, h, getLakePolygons(), ax, bx, ay, by, 2, w);
+  rasterTypes(types, w, h, getIcePolygons(), ax, bx, ay, by, (p) => (p.shelf ? 4 : 3), w);
+  return types;
 }
 
 /** 夜面城市灯光贴图：48 城真实坐标锚点 + 确定性程序化聚落 */
-function buildLightsTexture(maskCanvas) {
+function buildLightsTexture(landLow) {
   const c = document.createElement('canvas');
   c.width = LIGHT_W; c.height = LIGHT_H;
   const ctx = c.getContext('2d');
@@ -145,16 +67,12 @@ function buildLightsTexture(maskCanvas) {
   }
 
   // 程序化聚落：低海拔 + 中低纬 + 噪声聚簇（简化「人口分布」，非真实人口数据）
-  // 复用已光栅化的高分辨率掩膜缩放到 LOW_W×LOW_H，避免再次遍历 40 万点路径
-  const lowMask = document.createElement('canvas');
-  lowMask.width = LOW_W; lowMask.height = LOW_H;
-  const lctx = lowMask.getContext('2d', { willReadFrequently: true });
-  lctx.drawImage(maskCanvas, 0, 0, LOW_W, LOW_H);
-  const land = lctx.getImageData(0, 0, LOW_W, LOW_H).data;
+  // 复用低分辨率类型图（扫描线一次生成，避免再次遍历 40 万点路径）
   const N = 9000;
   for (let i = 0; i < N; i++) {
     const x = (rnd() * LOW_W) | 0, y = (rnd() * LOW_H) | 0;
-    if (!land[(y * LOW_W + x) * 4]) continue;
+    const t = landLow[y * LOW_W + x];
+    if (t !== 1 && t !== 2) continue;
     const lat = 90 - (y + 0.5) / LOW_H * 180;
     if (Math.abs(lat) > 62) continue;                      // 极地无聚落
     const lon = (x + 0.5) / LOW_W * 360 - 180;
@@ -207,14 +125,8 @@ function axisTable(count, toFrac, n) {
 }
 
 export function buildEarthTextures(maxAnisotropy = 4) {
-  // 1) 4096×2048 地表掩膜：直接以 10m 多边形光栅化，得到像素级海岸线；湖泊为类型 2
-  const maskCanvas = buildMaskCanvas(TEX_W, TEX_H);
-  const md = maskCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, TEX_W, TEX_H).data;
-  const landMap = new Uint8Array(TEX_W * TEX_H);   // 0 = 海洋，1 = 陆地，2 = 内陆湖泊，3 = 冰川/冰盖，4 = 浮冰架
-  for (let i = 0, p = 0; i < landMap.length; i++, p += 4) {
-    const r = md[p], g = md[p + 1], b = md[p + 2];
-    landMap[i] = r > 126 ? (g > 126 ? 1 : 2) : (g > 126 ? (b > 126 ? 4 : 3) : 0);
-  }
+  // 1) 4096×2048 地表类型图：扫描线直接由 10m 多边形光栅化，海岸线达像素级；湖泊 = 2
+  const landMap = buildMaskTypes(TEX_W, TEX_H);
 
   // 2) 高程场：经向把高程格点行重采样到 4096 列，纬向再对每行做 4 抽头插值
   const g = elevGrid();
@@ -248,10 +160,11 @@ export function buildEarthTextures(maxAnisotropy = 4) {
       const b = base[x];
       const t = landMap[rowOff + x];
       if (t === 2 || t === 4) { out[x] = 0; continue; }  // 湖面 / 浮冰架：海平面平坦面
+      if (t === 0) { out[x] = b < 0 ? b : 0; continue; }  // 海洋：不叠细节噪声（海面设色只用真实水深）
       const land = t === 1;
       const ice = t === 3;
-      const h = b + elevationDetail(lonRow[x], lat, land || ice, b, 3) * (ice ? 0.3 : 1);
-      out[x] = (land || ice) ? (h > 0 ? h : 0) : (h < 0 ? h : 0);
+      const h = b + elevationDetail(lonRow[x], lat, true, b, 2) * (ice ? 0.3 : 1);
+      out[x] = h > 0 ? h : 0;
     }
     return out;
   };
@@ -374,7 +287,7 @@ export function buildEarthTextures(maxAnisotropy = 4) {
   map.wrapS = THREE.RepeatWrapping;
   map.needsUpdate = true;
 
-  const lights = new THREE.CanvasTexture(buildLightsTexture(maskCanvas));
+  const lights = new THREE.CanvasTexture(buildLightsTexture(buildMaskTypes(LOW_W, LOW_H)));
   lights.colorSpace = THREE.NoColorSpace;      // 灯光强度按线性数据处理，避免 sRGB 解码把低亮度压没
   lights.wrapS = THREE.RepeatWrapping;
   lights.needsUpdate = true;

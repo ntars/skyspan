@@ -1,6 +1,7 @@
-// 高程内核：NOAA ETOPO1 0.25° 真实高程格网（双三次 Catmull-Rom 插值）+ 分形细节噪声
-// 陆地掩膜由 Natural Earth 10m 多边形光栅化（canvas，evenodd 保留湖泊洞）
-// 说明：0.25° 格网（约 28 km 格距，5 m 量化）+ 弱细节噪声；测点处海拔/水深主值来自真实测量数据。
+// 高程内核：全球 0.1° 真实高程/水深格网（Mapzen/AWS Terrain Tiles 6 级 2.4 km 重采样，含 SRTM/ASTER/ETOPO1/GEBCO）
+// + 双三次 Catmull-Rom 插值 + 局部起伏驱动的分形细节噪声
+// 陆地/湖泊/冰川类型由 Natural Earth 1:10m 多边形 evenodd 精确判定（1° 网格索引）
+// 说明：0.1° 格网（约 11 km 格距，5 m 量化）；测点海拔/水深主值来自真实高程数据。
 import { getLandPolygons, getLakePolygons } from '../data/coastlines.js';
 import { ELEV_W, ELEV_H, ELEV_LAT0, ELEV_LON0, ELEV_DEG, decodeElevGrid } from '../data/elevation.js';
 
@@ -13,14 +14,21 @@ function grid() {
 /** 供批量纹理采样器复用已解码的高程格网（避免重复解码） */
 export function elevGrid() { return grid(); }
 
-// ---------- 真实局部起伏场（0.25° 格网 3×3 邻域高差，米） ----------
+// ---------- 真实局部起伏场（0.1° 格网 3×3 邻域高差，米） ----------
 // 用于驱动程序化细节幅度：平原/高原面内起伏小 → 保持平滑，山脉与裂谷带起伏大 → 叠加更多细节
-let _rough = null;
-function roughGrid() {
-  if (_rough) return _rough;
+// 全量 3600×1800 计算量约 5800 万次采样（一次性 ~140 ms）；改为由 App 每帧调用 primeRelief(budgetMs) 分帧构建，
+// 完成前 localRelief 退化为按点现算（结果近似，仅过渡期使用），避免进入地表时出现单帧长阻塞。
+let _rough = null, _roughBuf = null, _roughRow = 0;
+
+/** 分帧构建局部起伏场；完成返回 true。每帧预算 budgetMs（毫秒） */
+export function primeRelief(budgetMs = 2) {
+  if (_rough) return true;
   const g = grid();
-  const r = new Float32Array(ELEV_W * ELEV_H);
-  for (let y = 0; y < ELEV_H; y++) {
+  if (!_roughBuf) { _roughBuf = new Float32Array(ELEV_W * ELEV_H); _roughRow = 0; }
+  const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const buf = _roughBuf;
+  while (_roughRow < ELEV_H) {
+    const y = _roughRow;
     const y0 = y > 0 ? y - 1 : 0, y1 = y < ELEV_H - 1 ? y + 1 : y;
     for (let x = 0; x < ELEV_W; x++) {
       const x0 = x > 0 ? x - 1 : 0, x1 = x < ELEV_W - 1 ? x + 1 : x;
@@ -33,16 +41,38 @@ function roughGrid() {
           if (v > mx) mx = v;
         }
       }
-      r[y * ELEV_W + x] = mx - mn;
+      buf[y * ELEV_W + x] = mx - mn;
+    }
+    _roughRow++;
+    if ((_roughRow & 7) === 0 && (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0 >= budgetMs) return false;
+  }
+  _rough = buf;
+  return true;
+}
+
+/** 按点现算 3×3 邻域高差（起伏场构建完成前的过渡路径） */
+function roughAt(lon, lat) {
+  const g = grid();
+  const cx = Math.max(0, Math.min(ELEV_W - 1, Math.round((lon - ELEV_LON0) / ELEV_DEG)));
+  const cy = Math.max(0, Math.min(ELEV_H - 1, Math.round((lat - ELEV_LAT0) / ELEV_DEG)));
+  let mn = 1e9, mx = -1e9;
+  const y0 = cy > 0 ? cy - 1 : 0, y1 = cy < ELEV_H - 1 ? cy + 1 : cy;
+  const x0 = cx > 0 ? cx - 1 : 0, x1 = cx < ELEV_W - 1 ? cx + 1 : cx;
+  for (let yy = y0; yy <= y1; yy++) {
+    const row = yy * ELEV_W;
+    for (let xx = x0; xx <= x1; xx++) {
+      const v = g[row + xx];
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
     }
   }
-  _rough = r;
-  return r;
+  return mx - mn;
 }
 
 /** 双线性插值局部起伏（米） */
 export function localRelief(lon, lat) {
-  const r = roughGrid();
+  const r = _rough;
+  if (!r) return roughAt(lon, lat);
   let fx = (lon - ELEV_LON0) / ELEV_DEG;
   let fy = (lat - ELEV_LAT0) / ELEV_DEG;
   fx = Math.max(0, Math.min(ELEV_W - 1.001, fx));
@@ -96,83 +126,101 @@ function fbm(x, y, oct = 5) {
   return s;
 }
 
-// ---------- 陆地掩膜（光栅化，evenodd 保留湖泊洞） ----------
-const MASK_W = 2048, MASK_H = 1024;
-let _mask = null;
+// ---------- 陆地/湖泊精确判定（Natural Earth 原始矢量多边形 + 1° 空间网格索引） ----------
+// 原先用 2048×1024 栅格掩膜，赤道处约 19 km/像素，光标读数与边界会出现公里级偏差；
+// 改为对 1:10m 多边形（0.001° ≈ 111 m 量化）做 evenodd 精确判定，并建立 1° 网格索引避免全量遍历。
+// 同时省去启动期 40 万顶点的掩膜光栅化。
+const IDX_GX = 360, IDX_GY = 180;
+let _geoIdx = null;
 
-function buildMask() {
-  const c = document.createElement('canvas');
-  c.width = MASK_W; c.height = MASK_H;
-  const ctx = c.getContext('2d', { willReadFrequently: true });
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, MASK_W, MASK_H);
-  ctx.fillStyle = '#fff';
-  for (const poly of getLandPolygons()) {
-    const rings = [poly.outer, ...poly.holes];
-    let minLon = Infinity, maxLon = -Infinity;
-    for (let i = 0; i < poly.outer.length; i++) {
-      const lo = poly.outer[i][0];
-      if (lo < minLon) minLon = lo;
-      if (lo > maxLon) maxLon = lo;
-    }
-    const offs = [0];
-    if (maxLon > 180) offs.push(-MASK_W);
-    if (minLon < -180) offs.push(MASK_W);
-    for (const dx of offs) {
-      ctx.beginPath();
-      for (const ring of rings) {
-        ring.forEach(([lon, lat], i) => {
-          const x = (lon + 180) / 360 * MASK_W + dx;
-          const y = (90 - lat) / 180 * MASK_H;
-          i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-        });
-        ctx.closePath();
-      }
-      ctx.fill('evenodd');
-    }
+function pointInRing(lon, lat, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+    if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
   }
-  // 主要湖泊：在陆地上覆盖为水体（红色像素 = 湖泊，白色 = 陆地，黑色 = 海洋）
-  ctx.fillStyle = '#f00';
-  for (const poly of getLakePolygons()) {
-    const rings = [poly.outer, ...poly.holes];
-    let minLon = Infinity, maxLon = -Infinity;
-    for (let i = 0; i < poly.outer.length; i++) {
-      const lo = poly.outer[i][0];
-      if (lo < minLon) minLon = lo;
-      if (lo > maxLon) maxLon = lo;
-    }
-    const offs = [0];
-    if (maxLon > 180) offs.push(-MASK_W);
-    if (minLon < -180) offs.push(MASK_W);
-    for (const dx of offs) {
-      ctx.beginPath();
-      for (const ring of rings) {
-        ring.forEach(([lon, lat], i) => {
-          const x = (lon + 180) / 360 * MASK_W + dx;
-          const y = (90 - lat) / 180 * MASK_H;
-          i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-        });
-        ctx.closePath();
-      }
-      ctx.fill('evenodd');
-    }
-  }
-  const d = ctx.getImageData(0, 0, MASK_W, MASK_H).data;
-  const m = new Uint8Array(MASK_W * MASK_H);
-  for (let i = 0; i < m.length; i++) {
-    m[i] = d[i * 4] > 127 ? (d[i * 4 + 1] > 127 ? 1 : 2) : 0;
-  }
-  return m;
+  return inside;
 }
 
-/** 地表类型：0 = 海洋，1 = 陆地，2 = 内陆湖泊 */
+function buildCellIndex(polys, kind) {
+  const cells = new Array(IDX_GX * IDX_GY);
+  for (let idx = 0; idx < polys.length; idx++) {
+    const poly = polys[idx];
+    const rings = [poly.outer, ...poly.holes];
+    let minLon = Infinity, maxLon = -Infinity, minLat = Infinity, maxLat = -Infinity;
+    for (let r = 0; r < rings.length; r++) {
+      const ring = rings[r];
+      for (let i = 0; i < ring.length; i++) {
+        const x = ring[i][0], y = ring[i][1];
+        if (x < minLon) minLon = x;
+        if (x > maxLon) maxLon = x;
+        if (y < minLat) minLat = y;
+        if (y > maxLat) maxLat = y;
+      }
+    }
+    const entry = { kind, outer: poly.outer, holes: poly.holes, minLon, maxLon, minLat, maxLat };
+    const cy0 = Math.max(0, Math.min(IDX_GY - 1, Math.floor(minLat + 90)));
+    const cy1 = Math.max(0, Math.min(IDX_GY - 1, Math.floor(maxLat + 90)));
+    for (const s of [-360, 0, 360]) {
+      const a = Math.max(-180, minLon + s), b = Math.min(180, maxLon + s);
+      if (a >= b) continue;
+      const cx0 = Math.max(0, Math.min(IDX_GX - 1, Math.floor(a + 180)));
+      const cx1 = Math.max(0, Math.min(IDX_GX - 1, Math.floor(b + 180)));
+      for (let cy = cy0; cy <= cy1; cy++) {
+        const row = cy * IDX_GX;
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const k = row + cx;
+          const list = cells[k] || (cells[k] = []);
+          if (list.length === 0 || list[list.length - 1] !== entry) list.push(entry);
+        }
+      }
+    }
+  }
+  return cells;
+}
+
+function buildGeoIndex() {
+  return {
+    land: buildCellIndex(getLandPolygons(), 'land'),
+    lakes: buildCellIndex(getLakePolygons(), 'lake')
+  };
+}
+
+/** 返回 0 海洋 / 1 陆地 / 2 内陆水体（含陆地多边形里的洞：里海等） */
+function testCells(cells, lon, lat) {
+  const cx = Math.max(0, Math.min(IDX_GX - 1, Math.floor(lon + 180)));
+  const cy = Math.max(0, Math.min(IDX_GY - 1, Math.floor(lat + 90)));
+  const list = cells[cy * IDX_GX + cx];
+  if (!list) return 0;
+  for (let e = 0; e < list.length; e++) {
+    const entry = list[e];
+    if (lat < entry.minLat || lat > entry.maxLat) continue;
+    for (const s of [-360, 0, 360]) {
+      const l = lon + s;
+      if (l < entry.minLon || l > entry.maxLon) continue;
+      if (!pointInRing(l, lat, entry.outer)) continue;
+      let inHole = false;
+      for (let h = 0; h < entry.holes.length; h++) {
+        if (pointInRing(l, lat, entry.holes[h])) { inHole = true; break; }
+      }
+      if (entry.kind === 'lake') {
+        if (!inHole) return 2;
+      } else {
+        return inHole ? 2 : 1;
+      }
+    }
+  }
+  return 0;
+}
+
+/** 地表类型：0 = 海洋，1 = 陆地，2 = 内陆湖泊（精确多边形判定） */
 export function surfaceType(lon, lat) {
-  if (!_mask) _mask = buildMask();
-  let x = Math.floor(((lon + 180) / 360) * MASK_W) % MASK_W;
-  if (x < 0) x += MASK_W;
-  const y = Math.floor((90 - lat) / 180 * MASK_H);
-  if (y < 0 || y >= MASK_H) return 0;
-  return _mask[y * MASK_W + x];
+  if (!(lat >= -90 && lat <= 90)) return 0;
+  if (!_geoIdx) _geoIdx = buildGeoIndex();
+  const lo = ((lon + 540) % 360) - 180;
+  const lake = testCells(_geoIdx.lakes, lo, lat);
+  if (lake) return 2;
+  return testCells(_geoIdx.land, lo, lat);
 }
 
 export function inLand(lon, lat) {
@@ -267,6 +315,43 @@ export function oceanDepth(lon, lat) {
   return Math.min(0, base + detail);
 }
 
+/** 2 倍频程归一化值噪声（世界缓存图等粗分辨率采样用，均值 0.5、范围 [0,1]） */
+function fbmFast(x, y) {
+  const n0 = valueNoise(x, y), n1 = valueNoise(x * 2.07 + 11.3, y * 2.07 + 5.7);
+  return (n0 + 0.5 * n1) / 1.5;
+}
+
+/**
+ * 世界缓存图专用快速高程采样（米，带符号）：双线性真实格网 + 2 倍频程细节。
+ * 世界图 20 km/px 量级，双三次与更高倍频程在此尺度不可分辨；热路径逐像素调用，需尽量少运算。
+ * type: 0 海洋 / 1 陆地 / 2 湖泊 / 3 冰川冰盖 / 4 浮冰架
+ */
+export function elevationWorldFast(lon, lat, type) {
+  if (type === 2 || type === 4) return 0;
+  const g = grid();
+  let fx = (lon - ELEV_LON0) / ELEV_DEG;
+  let fy = (lat - ELEV_LAT0) / ELEV_DEG;
+  if (fx < 0) fx = 0; else if (fx > ELEV_W - 1.0001) fx = ELEV_W - 1.0001;
+  if (fy < 0) fy = 0; else if (fy > ELEV_H - 1.0001) fy = ELEV_H - 1.0001;
+  const x0 = fx | 0, y0 = fy | 0, tx = fx - x0, ty = fy - y0;
+  const i = y0 * ELEV_W + x0;
+  const r0 = g[i] + (g[i + 1] - g[i]) * tx;
+  const r1 = g[i + ELEV_W] + (g[i + ELEV_W + 1] - g[i + ELEV_W]) * tx;
+  const b = r0 + (r1 - r0) * ty;
+  if (type === 0) {
+    const h = b + (fbmFast(lon * 0.9 + 31, lat * 0.9 + 57) - 0.5) * 100;
+    return h < 0 ? h : 0;
+  }
+  let h;
+  if (b <= 0) {
+    h = b + fbmFast(lon * 0.8 + 7, lat * 0.8 + 13) * 36;
+  } else {
+    const detail = (fbmFast(lon * 1.6 + 7, lat * 1.6 + 13) - 0.5) * (50 + 170 * Math.min(1, b / 3000));
+    h = b + detail * (type === 3 ? 0.3 : 1);
+  }
+  return h > 0 ? h : 0;
+}
+
 /**
  * 高倍视图细部地形（按当前米/像素合成，仅用于地表视图补丁）：
  * 山地叠加脊状分形（山脊/沟谷），平原叠加弱颗粒，海洋叠加深海丘陵纹理。
@@ -274,7 +359,7 @@ export function oceanDepth(lon, lat) {
  */
 export function landFineDetail(lon, lat, base, mpp) {
   if (base <= 0) return 0;
-  // 细节幅度同时取决于真实局部起伏（0.25° 格网邻域高差）与绝对海拔：
+  // 细节幅度同时取决于真实局部起伏（0.1° 格网邻域高差）与绝对海拔：
   // 平原/高原面内起伏小 → 保持平滑；山脉、裂谷、岛弧 → 明显起伏
   const relief = localRelief(lon, lat);
   const rn = Math.min(1, relief / 1800);
@@ -295,9 +380,21 @@ export function landFineDetail(lon, lat, base, mpp) {
   const n2 = fbm(lon * f2 + 5.1 + wr, lat * f2 + 9.9 - wr, 3);
   const r2 = Math.pow(1 - Math.abs(2 * n2 - 1), 1.25);
   const n3 = fbm(lon * f3 + 2.3, lat * f3 + 6.7, 2);
-  return (r1 - 0.52) * (14 + 300 * amp)
-       + (r2 - 0.52) * (6 + 130 * amp)
-       + (n3 - 0.5) * (3 + 58 * amp);
+  let h = (r1 - 0.52) * (14 + 300 * amp)
+        + (r2 - 0.52) * (6 + 130 * amp)
+        + (n3 - 0.5) * (3 + 58 * amp);
+  // 米级微起伏：按缩放逐级叠加（波长 80 m → 25 m → 8 m，振幅按波长等比衰减，保持坡度合理）；
+  // 仅在波长 ≥ 5 个屏幕像素时启用，远景不引入亚像素噪点；高倍（亚米~米/像素）下呈现岩石/积雪表面质感。
+  let Lm = L3, Am = 2.2 + 4.4 * amp;
+  for (let o = 0; o < 3; o++) {
+    Lm = Math.max(2.5, Lm / 3.2);
+    if (Lm < mpp * 5) break;
+    const fm = 111000 / Lm;
+    const nm = fbm(lon * fm + 19.3 + 3.1 * o, lat * fm + 51.1 + 7.7 * o, 2);
+    h += (Math.pow(1 - Math.abs(2 * nm - 1), 1.3) - 0.52) * Am;
+    Am *= 0.42;
+  }
+  return h;
 }
 
 export function seafloorDetail(lon, lat, base, mpp) {
@@ -333,6 +430,9 @@ export function elevationDetail(lon, lat, land, base, oct = 5) {
  * 程序化海拔（米）：返回 { elevation, land }
  */
 export function elevationAt(lon, lat) {
+  // 归一化经度到 [-180, 180)，避免窗口跨日界线时高程格网被夹到边缘
+  lon = ((lon + 540) % 360) - 180;
+  lat = Math.max(-89.999, Math.min(89.999, lat));
   const t = surfaceType(lon, lat);
   if (t === 2) return { elevation: lakeSurfaceElevation(lon, lat), land: false, lake: true };
   if (t === 0) return { elevation: oceanDepth(lon, lat), land: false };

@@ -141,7 +141,7 @@ button{font-family:inherit}
 #speed button.active{background:rgba(255,198,107,.14);color:var(--accent);border-color:rgba(255,198,107,.35);font-weight:600}
 
 /* ============ 帮助 ============ */
-#help{position:absolute;left:20px;bottom:20px;display:flex;gap:12px;padding:9px 13px;font-size:10px;color:var(--dim);z-index:12;border-radius:12px}
+#help{position:absolute;left:20px;bottom:20px;display:flex;flex-wrap:wrap;gap:6px 10px;padding:9px 12px;font-size:10px;color:var(--dim);z-index:12;border-radius:12px;max-width:200px}
 #help span{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
 #help b{color:var(--text);font-weight:600}
 #help kbd{padding:1px 5px;border:1px solid var(--stroke);border-radius:4px;font-size:9px;color:var(--text);font-family:var(--mono);background:rgba(255,255,255,.04)}
@@ -259,3 +259,26 @@ button{font-family:inherit}
   flex-shrink: 0;
 }
 #tl-now:hover { background: rgba(120, 170, 255, 0.16); }
+
+/* v1.3 地表光标探针 + 拖拽光标 */
+#surface-probe {
+  position: fixed;
+  z-index: 41;
+  left: 0; top: 0;
+  transform: translate(-50%, -100%);
+  pointer-events: none;
+  padding: 5px 11px;
+  border-radius: 9px;
+  font-size: 11px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #ffe2a8;
+  background: rgba(10, 16, 28, 0.82);
+  border: 1px solid rgba(255, 198, 107, 0.28);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+#surface-probe.show { opacity: 1; }
+#app.dragging { cursor: grabbing !important; }
+#app.dragging #scene { cursor: grabbing !important; }

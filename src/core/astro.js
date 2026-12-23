@@ -2,6 +2,24 @@
 // 坐标约定：对外统一输出 Three.js 右手系 Y-up 坐标（单位：米）
 //   X → 春分点方向，Y → 北天极（赤道北），Z → -Y_赤道
 import { AU, DEG, J2000, OBLIQUITY } from '../data/constants.js';
+import { MakeTime, SiderealTime, Rotation_EQJ_EQD, RotateVector } from 'astronomy-engine';
+import { EOP_MJD0, EOP_COUNT, decodeDUT1 } from '../data/eop.js';
+
+// ---------- UTC → UT1（IERS EOP 20 C04，逐日实测/预报，0.1 ms 量化） ----------
+let _dut1Tab = null;
+function dut1Table() {
+  if (!_dut1Tab) _dut1Tab = decodeDUT1();
+  return _dut1Tab;
+}
+/** UT1-UTC（秒）：表内线性插值；表外保持端点值（日常变化约 1 ms/日，月末误差为数十毫秒量级） */
+export function dut1At(jd) {
+  const tab = dut1Table();
+  const f = (jd - 2400000.5) - EOP_MJD0;
+  if (f <= 0) return tab[0];
+  if (f >= EOP_COUNT - 1) return tab[EOP_COUNT - 1];
+  const i = f | 0, t = f - i;
+  return tab[i] + (tab[i + 1] - tab[i]) * t;
+}
 
 /** 日期 -> 儒略日 (UT) */
 export function julianDate(date) {
@@ -119,42 +137,40 @@ export function rotationAngle(body, jd) {
   return norm2pi(((jd - J2000) / body.rotation) * Math.PI * 2);
 }
 
-/** 格林尼治平恒星时（GMST，弧度）—— 地球真实自转相位基准（IAU 1982 模型） */
-export function gmstRad(jd) {
-  const d = jd - J2000;
-  const deg = (280.46061837 + 360.98564736629 * d) % 360;
-  return (deg < 0 ? deg + 360 : deg) * DEG;
+// ---------- 恒星时 / 太阳下点（IAU 2006/2000B + UT1） ----------
+// astronomy-engine 提供 ERA + IAU 2006 岁差 + IAU 2000B 章动的格林尼治真恒星时（精度 <1 mas），
+// 但只接受 UTC；这里再叠加 UT1-UTC 引起的自转角修正（1 s UT1 ≈ 7.2921150e-5 rad）。
+export const EARTH_ROT_RATE = 7.2921150e-5;   // rad / s（地球自转角速度）
+let _atJd = NaN, _atTime = null, _atDate = null;
+/** JD(UTC) → astronomy-engine AstroTime（同 jd 缓存，供热力学/岁差章动矩阵复用） */
+export function astroTime(jd) {
+  if (jd !== _atJd) {
+    _atJd = jd;
+    _atDate = new Date((jd - 2440587.5) * 86400000);
+    _atTime = MakeTime(_atDate);
+  }
+  return _atTime;
 }
 
-/**
- * 分点差（equation of the equinoxes，弧度）：IAU 1980 章动主项（Meeus 第 22 章简化式）
- * 把平恒星时 GMST 修正为真恒星时 GAST，幅度约 ±1.1 秒时间（±0.0046°），亚角秒级自转相位。
- */
-export function equationOfEquinoxesRad(jd) {
-  const T = (jd - J2000) / 36525;
-  const Om = (125.04452 - 1934.136261 * T + 0.0020708 * T * T) * DEG;
-  const Ls = (280.4665 + 36000.7698 * T) * DEG;
-  const Lm = (218.3165 + 481267.8813 * T) * DEG;
-  const dPsi = (-17.20 * Math.sin(Om) - 1.32 * Math.sin(2 * Ls)
-    - 0.23 * Math.sin(2 * Lm) + 0.21 * Math.sin(2 * Om)) / 3600 * DEG;
-  const eps = OBLIQUITY + (9.20 * Math.cos(Om) + 0.57 * Math.cos(2 * Ls)
-    + 0.10 * Math.cos(2 * Lm) - 0.09 * Math.cos(2 * Om)) / 3600 * DEG;
-  return dPsi * Math.cos(eps) + (0.00264 * Math.sin(Om) + 0.000063 * Math.sin(2 * Om)) / 3600 * DEG;
-}
-
-/** 格林尼治真恒星时（GAST，弧度）= GMST + 分点差 */
+/** 格林尼治真恒星时（GAST，弧度，[0,2π)）：IAU 2006/2000B + UT1-UTC */
 export function gastRad(jd) {
-  return gmstRad(jd) + equationOfEquinoxesRad(jd);
+  const date = (jd === _atJd) ? _atDate : new Date((jd - 2440587.5) * 86400000);
+  const g = SiderealTime(date) * 15 * DEG + dut1At(jd) * EARTH_ROT_RATE;
+  return norm2pi(g);
 }
 
 /**
- * 太阳下点（subsolar point）：给定太阳地心方向（Three.js Y-up 赤道系，单位向量或距离向量）
- * 返回 { lon, lat }（度）。与 2D 地图/晨昏线共用；经度以真恒星时 GAST 归算。
+ * 太阳下点（subsolar point）：给定太阳地心方向（Three.js Y-up 赤道 J2000 坐标，单位或长度向量）
+ * 先把方向 J2000 → 当日真赤道（EQD，含岁差+章动），再以真恒星时 GAST 归算经度；返回 { lon, lat }（度）。
  */
 export function subsolarPoint(sunDir, jd) {
   const len = Math.hypot(sunDir.x, sunDir.y, sunDir.z) || 1;
-  const ra = Math.atan2(-sunDir.z / len, sunDir.x / len);
-  const dec = Math.asin(Math.max(-1, Math.min(1, sunDir.y / len)));
+  // Three 坐标 → 标准赤道坐标（x 春分点, y 赤道东, z 北天极）
+  const vs = { x: sunDir.x / len, y: -sunDir.z / len, z: sunDir.y / len };
+  const R = Rotation_EQJ_EQD(astroTime(jd));
+  const v = RotateVector(R, vs);                 // J2000 真赤道 → 当日真赤道
+  const ra = Math.atan2(v.y, v.x);
+  const dec = Math.asin(Math.max(-1, Math.min(1, v.z)));
   let lon = ((ra - gastRad(jd)) / DEG) % 360;
   lon = ((lon + 540) % 360) - 180;
   return { lon, lat: dec / DEG };

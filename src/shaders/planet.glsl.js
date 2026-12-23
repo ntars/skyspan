@@ -177,13 +177,17 @@ uniform vec3 uColor;
 uniform vec3 uCamPos;
 uniform float uPower;
 uniform float uGain;
+uniform float uTime;
 varying vec3 vNormalW;
 varying vec3 vPosW;
 void main(){
   vec3 n = normalize(vNormalW);
   vec3 vdir = normalize(uCamPos - vPosW);
   float rim = pow(1.0 - abs(dot(n, vdir)), uPower);
-  gl_FragColor = vec4(uColor * rim * uGain, rim * uGain);
+  // 缓慢呼吸的日冕脉动 + 细碎射线感
+  float pulse = 1.0 + 0.055*sin(uTime*0.85);
+  float rays = 1.0 + 0.04*sin(uTime*1.7 + vPosW.x*0.0000004 + vPosW.y*0.0000003);
+  gl_FragColor = vec4(uColor * rim * uGain * pulse * rays, rim * uGain * pulse);
 }
 `;
 

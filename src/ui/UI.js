@@ -141,8 +141,9 @@ export class UI {
 
       <div id="help" class="glass">
         <span><b>滚轮</b>缩放</span><span><b>拖拽</b>平移/旋转</span><span><b>点击</b>聚焦</span>
+        <span><b>双击</b>放大/聚焦</span>
         <span><kbd>F</kbd>聚焦</span><span><kbd>空格</kbd>暂停</span><span><kbd>ESC</kbd>返回</span>
-        <span><kbd>0-9</kbd>天体</span><span><kbd>T</kbd>现在</span>
+        <span><kbd>0-9</kbd>天体</span><span><kbd>T</kbd>现在</span><span><kbd>R</kbd>复位</span>
       </div>
 
       <div id="layer-panel" class="glass">
@@ -159,6 +160,7 @@ export class UI {
 
       <div id="labels"></div>
       <div id="hover-tip" class="glass"></div>
+      <div id="surface-probe" class="glass"></div>
       <div id="toast"></div>
     `;
 
@@ -311,10 +313,11 @@ export class UI {
   setTime(jd) {
     const d = dateFromJD(jd);
     const pad = (n) => String(n).padStart(2, '0');
-    el('tl-date').textContent = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}  ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+    const txt = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}  ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+    if (txt !== this._timeTxt) { this._timeTxt = txt; el('tl-date').textContent = txt; }
     if (!this.scrubbing) {
-      const pct = Math.max(0, Math.min(1, (jd - 2451545.0) / 36525));
-      el('time-range').value = Math.round(pct * 1000);
+      const val = Math.round(Math.max(0, Math.min(1, (jd - 2451545.0) / 36525)) * 1000);
+      if (val !== this._rangeVal) { this._rangeVal = val; el('time-range').value = val; }
     }
   }
 
@@ -333,17 +336,27 @@ export class UI {
   }
 
   // ---------- HUD ----------
+  /** 写 HUD 并缓存上次值：仅在文本/进度变化时触碰 DOM（每帧调用也几乎零开销） */
   setHUD({ level, fov, target, geo, logFrac, surface }) {
-    el('h-level').textContent = level;
-    el('h-fov').textContent = fov;
-    el('h-target').textContent = target;
-    el('h-geo').textContent = geo || '—';
-    el('h-geo-cell').style.display = geo ? '' : 'none';
-    el('scale-thumb').style.left = (Math.max(0, Math.min(1, logFrac)) * 100) + '%';
-    el('exit-surface').classList.toggle('show', !!surface);
+    const c = this._hud || (this._hud = {});
+    const geoText = geo || '—';
+    if (c.level !== level) { c.level = level; el('h-level').textContent = level; }
+    if (c.fov !== fov) { c.fov = fov; el('h-fov').textContent = fov; }
+    if (c.target !== target) { c.target = target; el('h-target').textContent = target; }
+    if (c.geo !== geoText) {
+      c.geo = geoText;
+      el('h-geo').textContent = geoText;
+      el('h-geo-cell').style.display = geo ? '' : 'none';
+    }
+    const frac = Math.max(0, Math.min(1, logFrac));
+    const pct = Math.round(frac * 1000) / 10;
+    if (c.pct !== pct) { c.pct = pct; el('scale-thumb').style.left = pct + '%'; }
+    if (c.surface !== !!surface) { c.surface = !!surface; el('exit-surface').classList.toggle('show', !!surface); }
   }
 
   setActiveLevel(level) {
+    if (this._activeLevel === level) return;
+    this._activeLevel = level;
     el('levels').querySelectorAll('.lv').forEach(d => d.classList.toggle('active', d.dataset.level === level));
   }
 
@@ -412,6 +425,20 @@ export class UI {
     t.classList.add('show');
     clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  }
+
+  /** 近地地表光标探针（海拔 / 经纬度读数） */
+  setProbe(info) {
+    const node = el('surface-probe');
+    if (!node) return;
+    if (!info) { node.classList.remove('show'); return; }
+    if (node.textContent !== info.text) node.textContent = info.text;
+    const w = node.offsetWidth || 220;
+    const x = Math.max(w / 2 + 10, Math.min(innerWidth - w / 2 - 10, info.x));
+    const y = Math.max(44, info.y - 18);
+    node.style.left = `${x}px`;
+    node.style.top = `${y}px`;
+    node.classList.add('show');
   }
 
   /** 悬停天体名称提示 */
