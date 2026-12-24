@@ -76,6 +76,8 @@ export class EarthDetail {
     this._lastBuild = -1e9;
     this._lastDyn = -1e9;
     this._dirty = true;
+    this._dirtyAt = -1e9;
+    this.busyState = true;       // 细化状态（供 HUD 指示）
     this._jdb = 0;
     this._basis = { n0: new THREE.Vector3(), east: new THREE.Vector3(), north: new THREE.Vector3() };
     this._qBasis = new THREE.Quaternion();
@@ -83,7 +85,10 @@ export class EarthDetail {
     this._nx = 0; this._ny = 0;
   }
 
-  invalidate() { this._dirty = true; this._lastBuild = -1e9; }
+  invalidate() {
+    this._dirty = true;
+    this._dirtyAt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  }
 
   /**
    * 可见球面覆盖半径（弧度）+ 星下点：
@@ -135,6 +140,7 @@ export class EarthDetail {
     const jdb = st.jd != null ? Math.round(st.jd * 500) : 0;
 
     let needWindow = this._dirty || !this.win;
+    const burst = this._dirty ? now - this._dirtyAt : 1e9;   // 连续图层切换合并防抖（≤80 ms 内的变更合并为一次重建）
     if (!needWindow) {
       const w = this.win;
       const halfLat = w.degLat / 2, halfLon = w.degLon / 2;
@@ -159,7 +165,8 @@ export class EarthDetail {
     this.earth.quality = st.busy ? 0.35 : 1;
     let rendered = false;
 
-    if (needWindow && now - this._lastBuild >= 42) {
+    const gate = 42;
+    if (needWindow && now - this._lastBuild >= gate && burst >= (this.win ? 80 : 0)) {
       const M = WIN_MARGIN;
       const dLatM = dLatDeg * M;
       let latMin = cov.nadLat - dLatM, latMax = cov.nadLat + dLatM;
@@ -213,6 +220,10 @@ export class EarthDetail {
       }
     }
     this._rendered = rendered;
+    // 细分状态：窗口待重建（含防抖等待）、球面补丁正在分帧计算或待升级
+    const em = this.earth;
+    const patchBusy = em.cam.zoom >= 4.2 && (!!em._job || em.patchNeedsUpgrade());
+    this.busyState = needWindow || patchBusy;
     this.place(st.q, st.earthPos);
   }
 

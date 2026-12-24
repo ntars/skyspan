@@ -16,8 +16,9 @@ function polyBBox(poly) {
   }
   return (poly._bb = [mnLon, mxLon, mnLat, mxLat]);
 }
-import { elevationAt, elevationColorLUT, elevationLabel, elevationWorldFast, landElevation, oceanDepth, landFineDetail, seafloorDetail } from '../core/terrain.js';
+import { elevationAt, elevationLabel, elevationColorLUT, elevationWorldFast } from '../core/terrain.js';
 import { rasterTypes } from './raster.js';
+import { createPatchJob, stepPatchJob } from './patchCore.js';
 import { subsolarPoint } from '../core/astro.js';
 import { helioPositionOf } from '../core/ephemeris.js';
 import { mulberry32 } from '../core/astro.js';
@@ -26,7 +27,7 @@ const WORLD_W = 2048, WORLD_H = 1024;   // 世界缓存图层分辨率
 const DN_W = 1024, DN_H = 512;          // 晨昏线缓存分辨率（0.35°/px，暮光过渡更平滑）
 const MAJOR_CITIES = ['北京', '纽约', '伦敦', '东京', '巴黎', '悉尼', '开罗', '莫斯科'];
 const ELEV_VIEW_ZOOM = 4.2;    // 缩放超过此值时改用「视图自适应」高程渲染（避免放大世界缓存造成模糊）
-const PATCH_MAX_PX = 1800000;  // 视图补丁像素上限（按窗口自适应分辨率）
+const nowMsLocal = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 export class EarthMap {
   constructor(canvas, layers = null, opts = {}) {
@@ -55,6 +56,9 @@ export class EarthMap {
     this._hsBuf = null;
     this._patchDirty = false;        // 新补丁完成通知（EarthDetail 合成窗口纹理后清除）
     this._dnBuiltAt = -1e9;
+    // 补丁 Worker：可用时整块异步计算（主线程零占用），不可用/失败回退主线程分帧
+    this._worker = null; this._workerReady = false; this._workerBroken = false;
+    this._wjob = null; this._wseq = 0;
     if (!this.offscreen) this.resize();
   }
 
@@ -317,15 +321,19 @@ export class EarthMap {
         const lon = (x + 0.5) / w * 360 - 180;
         const dLon = lon * Math.PI / 180 - lonS;
         const cosZ = cosZBase + cl * clat * Math.cos(dLon);   // 太阳高度角余弦
-        // 夜面压暗 + 晨昏线暮光带：太阳高度 -3°~-12° 之间偏暖橙，深夜为冷暗蓝
-        const night = cosZ < 0 ? Math.min(1, -cosZ / 0.30) : 0;
-        const twx = (cosZ + 0.055) / 0.075;
-        const tw = Math.exp(-twx * twx);   // 高斯暮光带（中心约太阳高度 -3°）
-        const a = Math.min(0.80, Math.pow(night, 0.72) * 0.66 + tw * 0.15);
+        // 三层昼夜过渡（按太阳高度角 cosZ）：民用暮光暖橙带（约 -6°~+1°）、蓝调时刻（约 -13°~-5°）、
+        // 深夜冷海军蓝（保留极弱地表可读性，城市灯光在其上自发光）
+        const night = cosZ < 0 ? Math.min(1, -cosZ / 0.26) : 0;
+        const t1x = (cosZ + 0.045) / 0.062;
+        const t1 = Math.exp(-t1x * t1x);          // 暖橙暮光带
+        const t2x = (cosZ + 0.135) / 0.070;
+        const t2 = Math.exp(-t2x * t2x);          // 蓝调时刻
+        const a = Math.min(0.90, Math.pow(night, 0.62) * 0.82 + t1 * 0.26 + t2 * 0.14);
         const i = (y * w + x) * 4;
-        d[i] = 4 + tw * 208;
-        d[i + 1] = 8 + tw * 74;
-        d[i + 2] = 22 + tw * 22;
+        // 深夜基色 (4,10,27) → 蓝调 (44,74,136) → 暮光 (255,102,42)
+        d[i] = Math.min(255, 4 + t2 * 40 + t1 * 251);
+        d[i + 1] = Math.min(255, 10 + t2 * 64 + t1 * 92);
+        d[i + 2] = Math.min(255, 27 + t2 * 109 + t1 * 15);
         d[i + 3] = Math.round(a * 255);
       }
     }
@@ -373,8 +381,8 @@ export class EarthMap {
       if (night <= 0.02) continue;
       const r = rMax * (0.30 + pw * 0.72);
       // 小半径光点因贴图缩放采样损失亮度，按面积补偿，保持点状光源的观感与能量
-      const comp = Math.max(1, Math.min(1.9, 3.0 / r));
-      const a = (0.075 + pw * 0.32) * night * this.opacity * aScale * 0.92 * comp;
+      const comp = Math.max(1, Math.min(2.0, 3.0 / r));
+      const a = (0.10 + pw * 0.40) * night * this.opacity * aScale * 1.05 * comp;
       ctx.globalAlpha = Math.min(1, a);
       ctx.drawImage(sp, x - r, y - r, r * 2, r * 2);
     }
@@ -461,7 +469,55 @@ export class EarthMap {
     const wantQ = (meta && meta.baseKey === baseKey) ? q : 0.35;
     const j = this._job;
     if (j && j.baseKey === baseKey && j.q === wantQ) return false;
+    const wj = this._wjob;
+    if (wj && wj.baseKey === baseKey && wj.q === wantQ) return false;
     return true;
+  }
+
+  /** 启动补丁任务：优先 Worker（整块异步）；否则主线程分帧（stepPatch） */
+  startJob(baseKey, q) {
+    if (!this._workerBroken && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined' && typeof ImageBitmap !== 'undefined') {
+      if (this.startWorkerJob(baseKey, q)) return;
+    }
+    this.startPatchJob(baseKey, q);
+  }
+
+  startWorkerJob(baseKey, q) {
+    try {
+      if (!this._worker) {
+        const w = new Worker(new URL('./patchWorker.js', import.meta.url), { type: 'module' });
+        w.onmessage = (e) => this._onWorkerMsg(e.data || {});
+        w.onerror = () => { this._workerBroken = true; try { w.terminate(); } catch {} this._worker = null; this._wjob = null; };
+        this._worker = w;
+        w.postMessage({ type: 'init', elevUrl: new URL('data/elevation.bin', document.baseURI).href });
+      }
+      const id = ++this._wseq;
+      this._wjob = { id, baseKey, q, lon: this.cam.lon, lat: this.cam.lat, zoom: this.cam.zoom, t0: nowMsLocal() };
+      this._worker.postMessage({ id, baseKey, q, lon: this.cam.lon, lat: this.cam.lat, zoom: this.cam.zoom, pxPerRad: this.pxPerRad, w: this.w, h: this.h });
+      return true;
+    } catch {
+      this._workerBroken = true;
+      if (this._worker) { try { this._worker.terminate(); } catch {} }
+      this._worker = null; this._wjob = null;
+      return false;
+    }
+  }
+
+  _onWorkerMsg(m) {
+    const wj = this._wjob;
+    if (!m.ok) { this._workerBroken = true; this._wjob = null; return; }
+    // 丢弃过期结果（窗口/缩放已变化）
+    if (!wj || m.id !== wj.id) { if (m.bitmap && m.bitmap.close) m.bitmap.close(); return; }
+    this._wjob = null;
+    const old = this._elevPatch;
+    this._elevPatch = m.bitmap;
+    if (old && typeof old.close === 'function') old.close();
+    this._elevMeta = {
+      key: `${m.baseKey}|q${m.q}`, baseKey: m.baseKey, q: m.q,
+      lon: m.lon, lat: m.lat, zoom: m.zoom, scale: m.scale, pw: m.pw, ph: m.ph,
+      ms: m.ms
+    };
+    this._patchDirty = true;
   }
 
   consumePatchDirty() { const d = this._patchDirty; this._patchDirty = false; return d; }
@@ -474,8 +530,9 @@ export class EarthMap {
     if (!satisfied) {
       // 新窗口首次先给 draft 档（快速出图），静止后再升级 full 档
       const wantQ = (meta && meta.baseKey === baseKey) ? qDes : 0.35;
-      const j = this._job;
-      if (!j || j.baseKey !== baseKey || j.q !== wantQ) this.startPatchJob(baseKey, wantQ);
+      const j = this._job, wj = this._wjob;
+      const have = (j && j.baseKey === baseKey && j.q === wantQ) || (wj && wj.baseKey === baseKey && wj.q === wantQ);
+      if (!have) this.startJob(baseKey, wantQ);
     }
     const m = this._elevMeta;
     if (!m || !this._elevPatch) return;
@@ -489,190 +546,30 @@ export class EarthMap {
     ctx.globalAlpha = this.opacity;
   }
 
-  /** 建立补丁任务：同步只做矢量掩膜（快），逐像素高程采样/设色由 stepPatch 分帧完成 */
+  /** 建立主线程补丁任务（回退路径）：共用 patchCore 的扫描线与逐像素计算 */
   startPatchJob(baseKey, q) {
-    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    const budget = PATCH_MAX_PX * (q < 0.99 ? 0.35 : 1);
-    const scale = Math.min(1.4, Math.sqrt(budget / Math.max(1, this.w * this.h)));
-    const pw = Math.max(4, Math.ceil(this.w * scale));
-    const ph = Math.max(4, Math.ceil(this.h * scale));
-
-    // 1) 矢量陆海/湖泊/冰面类型图（扫描线光栅化，补丁分辨率；含湖泊洞与经度环绕副本）
-    const types = new Uint8Array(pw * ph);
-    const s = this.pxPerRad * Math.PI / 180;      // 屏幕 px / 度
-    const k = s * scale;                          // 补丁 px / 度
-    const ax = k, bx = (this.w / 2 - this.cam.lon * s) * scale;
-    const ay = -k, by = (this.h / 2 + this.cam.lat * s) * scale;
-    rasterTypes(types, pw, ph, getLandPolygons(), ax, bx, ay, by, 1, 360 * k);
-    rasterTypes(types, pw, ph, getLakePolygons(), ax, bx, ay, by, 2, 360 * k);
-    rasterTypes(types, pw, ph, getIcePolygons(), ax, bx, ay, by, (p) => (p.shelf ? 4 : 3), 360 * k);
-
+    const now = nowMsLocal();
+    const job = createPatchJob({
+      lon: this.cam.lon, lat: this.cam.lat, zoom: this.cam.zoom,
+      pxPerRad: this.pxPerRad, w: this.w, h: this.h, q
+    });
+    job.baseKey = baseKey;
     let alt = this._patchAlt;
     if (!alt) alt = this._patchAlt = document.createElement('canvas');
-    alt.width = pw; alt.height = ph;
+    alt.width = job.pw; alt.height = job.ph;
     const pc = alt.getContext('2d');
-    const img = pc.createImageData(pw, ph);
-    let hs = this._hsBuf;
-    if (!hs || hs.length < pw * ph) hs = this._hsBuf = new Float32Array(pw * ph);
-
-    this._job = {
-      baseKey, q, lon: this.cam.lon, lat: this.cam.lat, zoom: this.cam.zoom,
-      pw, ph, scale, types, hs, img, alt, pc,
-      phase: 0, row: 0, t0: now
-    };
+    const img = pc.createImageData(job.pw, job.ph);
+    job.img = img;
+    job.alt = alt; job.pc = pc; job.t0 = now;
+    this._job = job;
   }
 
-  /** 每帧推进补丁任务（App.loop 调用）：时间片内完成若干行，全部完成后交换补丁并置脏 */
+  /** 每帧推进主线程补丁任务（App.loop 调用）；全部完成后交换补丁并置脏 */
   stepPatch(budgetMs = 7) {
     const j = this._job;
     if (!j) return;
-    const pnow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    const t0 = pnow();
-    const pw = j.pw, ph = j.ph, scale = j.scale, types = j.types, hs = j.hs, d = j.img.data;
-    const s = this.pxPerRad * Math.PI / 180;
-    const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
-    const smooth = (a, b, v) => { const t = clamp01((v - a) / (b - a)); return t * t * (3 - 2 * t); };
-
-    // ---- 阶段 0：逐像素真实高程采样（双三次格网 + 细节噪声，按类型分支） ----
-    if (j.phase === 0) {
-      const cellDeg = 1 / (s * scale);
-      while (j.row < ph) {
-        const y = j.row;
-        const lat = this.cam.lat - ((y + 0.5) / scale - this.h / 2) / s;
-        const laOk = Math.max(-89.99, Math.min(89.99, lat));
-        const mpp = cellDeg * 111320 * Math.max(0.02, Math.cos(laOk * Math.PI / 180));
-        const base = y * pw;
-        for (let x = 0; x < pw; x++) {
-          const lonRaw = this.cam.lon + ((x + 0.5) / scale - this.w / 2) / s;
-          const lon = ((lonRaw + 540) % 360) - 180;
-          const tp = types[base + x];
-          if (tp === 2 || tp === 4) {
-            hs[base + x] = 0;                       // 湖泊 / 浮冰架：海平面
-          } else if (tp === 3) {
-            const b = landElevation(lon, laOk);
-            hs[base + x] = b + landFineDetail(lon, laOk, b, mpp) * 0.28;
-          } else if (tp === 1) {
-            const b = landElevation(lon, laOk);
-            hs[base + x] = b + landFineDetail(lon, laOk, b, mpp);
-          } else {
-            const b = oceanDepth(lon, laOk);
-            hs[base + x] = b + seafloorDetail(lon, laOk, b, mpp);
-          }
-        }
-        j.row++;
-        if (pnow() - t0 >= budgetMs) return;
-      }
-      j.phase = 1; j.row = 0;
-    }
-
-    // ---- 阶段 1：分层设色 + 山体阴影 + 裸岩/雪线 + 冰川/冰盖 ----
-    if (j.phase === 1) {
-      const cellDeg = 1 / (s * scale);
-      const lut = elevationColorLUT();
-      const landLut = lut.land, seaLut = lut.sea;
-      const LAKE_R = 51, LAKE_G = 131, LAKE_B = 202;
-      while (j.row < ph) {
-        const y = j.row;
-        const lat = this.cam.lat - ((y + 0.5) / scale - this.h / 2) / s;
-        const laRad = lat * Math.PI / 180;
-        const rowMpp = cellDeg * 111320 * Math.max(0.02, Math.cos(laRad));
-        const polar = Math.max(0, Math.min(1, (Math.abs(lat) - 66) / 12));
-        const absLat = Math.abs(lat);
-        // 雪线：低纬约 5500 m，随纬度升高按 110 m/° 下降（46° 约 3200 m、60° 约 1700 m）
-        const snowline = absLat <= 25 ? 5500 : Math.max(0, 5500 - (absLat - 25) * 110);
-        const base = y * pw;
-        for (let x = 0; x < pw; x++) {
-          const i = (base + x) * 4;
-          const tp = types[base + x];
-          let cr, cg, cb; let shade = 1;
-          const h = hs[base + x];
-          const xm = x > 0 ? x - 1 : 0, xp = x < pw - 1 ? x + 1 : pw - 1;
-          const ym = y > 0 ? y - 1 : 0, yp = y < ph - 1 ? y + 1 : ph - 1;
-          const xl = hs[base + xm], xr = hs[base + xp];
-          const yu = hs[ym * pw + x], yd = hs[yp * pw + x];
-          // 坡度（无量纲，m/m，x 向东、y 向南）
-          const gx = (xr - xl) / (2 * rowMpp);
-          const gy = (yd - yu) / (2 * rowMpp);
-          const slope = Math.sqrt(gx * gx + gy * gy);
-          if (tp === 2) {
-            cr = LAKE_R; cg = LAKE_G; cb = LAKE_B;
-          } else if (tp === 3 || tp === 4) {
-            const curv = (xl + xr + yu + yd - 4 * h) / (4 * rowMpp);
-            const sun = clamp01(0.5 - (gx + gy) * 1.8 + curv * 0.95);
-            const sr = 158 + 97 * sun, sg = 180 + 74 * sun, sb = 214 + 38 * sun;
-            if (tp === 4) {
-              // 浮冰架：偏蓝灰的平坦冰面，陡坎处透出淡蓝冰裂隙
-              shade = 1 + Math.max(-0.2, Math.min(0.22, -(gx + gy) * 0.34)) + Math.max(-0.08, Math.min(0.07, curv * 0.3));
-              shade = Math.max(0.74, Math.min(1.2, shade));
-              const crev = smooth(0.25, 1.1, slope) * 0.45;
-              cr = 212 + (150 - 212) * crev; cg = 232 + (196 - 232) * crev; cb = 244 + (229 - 244) * crev;
-            } else {
-              // 冰川/冰盖：按真实高程与坡度决定冰雪覆盖——高纬冰盖与极高海拔为冰雪，
-              // 冰川末端、冰缘与陡崖露出裸岩；冰雪面按坡度做强烈明暗（受光暖白、背阴冷蓝）
-              const lc = landLut[h <= 0 ? 0 : h >= 6400 ? 6400 : h | 0];
-              let lr = (lc >> 16) & 255, lg = (lc >> 8) & 255, lb = lc & 255;
-              const rock = smooth(0.58, 1.6, slope) * 0.58;
-              if (rock > 0.01) {
-                lr += (Math.min(206, 116 + h * 0.016) - lr) * rock;
-                lg += (Math.min(196, 108 + h * 0.014) - lg) * rock;
-                lb += (Math.min(186, 98 + h * 0.012) - lb) * rock;
-              }
-              const cover = Math.max(smooth(60, 68, absLat), smooth(1800, 3600, h)) * (1 - 0.5 * smooth(1.0, 2.2, slope));
-              const crev = smooth(0.55, 1.5, slope) * 0.35;
-              const ir = sr + (150 - sr) * crev, ig = sg + (196 - sg) * crev, ib = sb + (229 - sb) * crev;
-              cr = lr + (ir - lr) * cover; cg = lg + (ig - lg) * cover; cb = lb + (ib - lb) * cover;
-              shade = 1 + Math.max(-0.34, Math.min(0.36, -(gx + gy) * 0.85)) + Math.max(-0.1, Math.min(0.09, curv * 0.6));
-              shade = Math.max(0.62, Math.min(1.3, shade));
-            }
-          } else if (tp === 1) {
-            const lc = landLut[h <= 0 ? 0 : h >= 6400 ? 6400 : h | 0];
-            cr = (lc >> 16) & 255; cg = (lc >> 8) & 255; cb = lc & 255;
-            // 西北向照明 + 沟谷环境遮蔽（凹处压暗、山脊提亮）
-            const illum = -(gx + gy) * 1.15;
-            const curv = (xl + xr + yu + yd - 4 * h) / (4 * rowMpp);
-            shade = 1 + Math.max(-0.44, Math.min(0.48, illum)) + Math.max(-0.15, Math.min(0.13, curv * 0.85));
-            shade = Math.max(0.5, Math.min(1.42, shade));
-            // 裸岩：很陡的坡面（约 30° 以上）植被难以附着，向岩灰色轻微过渡
-            const rock = smooth(0.58, 1.6, slope) * 0.58;
-            if (rock > 0.01) {
-              const rr = Math.min(206, 116 + h * 0.016);
-              const rg = Math.min(196, 108 + h * 0.014);
-              const rb = Math.min(186, 98 + h * 0.012);
-              cr += (rr - cr) * rock; cg += (rg - cg) * rock; cb += (rb - cb) * rock;
-            }
-            // 雪线：只覆盖雪线以上的山脊与平缓面；阴坡（冬半球偏北坡）雪线更低，阳坡更高
-            const aspect = Math.max(-1, Math.min(1, -gy * 3.2)) * (lat >= 0 ? -1 : 1);
-            const snowH = snowline + aspect * 420;
-            if (h > snowH - 180) {
-              // 宽过渡带（约 900 m）+ 坡度抑制，避免细部起伏把雪线撕成锯齿状噪点
-              const snow = smooth(snowH - 180, snowH + 720, h) * (1 - 0.72 * smooth(0.95, 2.2, slope));
-              if (snow > 0.01) {
-                // 积雪自身的光照响应：受光暖白、背阴冷蓝（雪面高反照率，明暗对比强于裸地）
-                const sun = clamp01(0.5 - (gx + gy) * 1.9 + curv * 0.95);
-                const sr = 158 + 97 * sun, sg = 180 + 74 * sun, sb = 214 + 38 * sun;
-                const sw = snow * 0.94;
-                cr += (sr - cr) * sw; cg += (sg - cg) * sw; cb += (sb - cb) * sw;
-              }
-            }
-            if (polar > 0) {
-              const w = polar * 0.88;
-              cr += (238 - cr) * w; cg += (243 - cg) * w; cb += (250 - cb) * w;
-            }
-          } else {
-            const sc = seaLut[h >= 0 ? 0 : h <= -12000 ? 12000 : (-h) | 0];
-            cr = (sc >> 16) & 255; cg = (sc >> 8) & 255; cb = sc & 255;
-            // 海底地形阴影：极弱的方向光照，保留水深设色为主
-            shade = Math.max(0.84, Math.min(1.16, 1 - (gx + gy) * 0.32));
-          }
-          d[i] = cr * shade;
-          d[i + 1] = cg * shade;
-          d[i + 2] = cb * shade;
-          d[i + 3] = 255;
-        }
-        j.row++;
-        if (pnow() - t0 >= budgetMs) return;
-      }
-      // 完成：写入备用画布并交换为当前补丁
+    const done = stepPatchJob(j, budgetMs);
+    if (done) {
       j.pc.putImageData(j.img, 0, 0);
       const old = this._elevPatch;
       this._elevPatch = j.alt;
@@ -680,7 +577,7 @@ export class EarthMap {
       this._elevMeta = {
         key: `${j.baseKey}|q${j.q}`, baseKey: j.baseKey, q: j.q,
         lon: j.lon, lat: j.lat, zoom: j.zoom, scale: j.scale, pw: j.pw, ph: j.ph,
-        ms: pnow() - j.t0
+        ms: nowMsLocal() - j.t0
       };
       this._job = null;
       this._patchDirty = true;
