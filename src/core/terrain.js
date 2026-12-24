@@ -3,12 +3,19 @@
 // 陆地/湖泊/冰川类型由 Natural Earth 1:10m 多边形 evenodd 精确判定（1° 网格索引）
 // 说明：0.1° 格网（约 11 km 格距，5 m 量化）；测点海拔/水深主值来自真实高程数据。
 import { getLandPolygons, getLakePolygons } from '../data/coastlines.js';
-import { ELEV_W, ELEV_H, ELEV_LAT0, ELEV_LON0, ELEV_DEG, decodeElevGrid } from '../data/elevation.js';
+import { ELEV_W, ELEV_H, ELEV_LAT0, ELEV_LON0, ELEV_DEG } from '../data/elevation.js';
 
 // ---------- 真实高程格网 ----------
+// 由 loadElevation()（Worker 异步解码 public/data/elevation.bin）注入；未加载前访问会抛出明确错误
 let _grid = null;
+/** 注入已解码的高程格网（Int16Array，米）；同时重置依赖它的起伏场缓存 */
+export function setElevGrid(g) {
+  _grid = g;
+  _rough = null; _roughBuf = null; _roughRow = 0;
+}
+export function hasElevGrid() { return !!_grid; }
 function grid() {
-  if (!_grid) _grid = decodeElevGrid();
+  if (!_grid) throw new Error('高程数据尚未加载（loadElevation 未完成）');
   return _grid;
 }
 /** 供批量纹理采样器复用已解码的高程格网（避免重复解码） */
