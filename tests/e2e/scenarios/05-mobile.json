@@ -1,0 +1,15 @@
+{
+  "name": "移动端390布局/时间弹层",
+  "url": "/?view=surface&elevation=1&lon=116.4&lat=39.9&zoom=45&t=2026-12-24T04:00:00Z",
+  "width": 390, "height": 844, "wait": 16000,
+  "steps": [
+    { "type": "check", "label": "无横向溢出且信息卡默认收起", "expr": "(()=>({ov:document.documentElement.scrollWidth-innerWidth,card:document.getElementById('info-card').classList.contains('open')}))()", "expect": { "ov": 0, "card": false } },
+    { "type": "check", "label": "顶部栏/搜索/HUD/时间轴/层级条均在视口内", "expr": "(()=>{const R=id=>{const b=document.getElementById(id).getBoundingClientRect();return [Math.round(b.left),Math.round(b.right),Math.round(b.top),Math.round(b.bottom)]};const r={brand:R('brand'),search:R('search'),hud:R('hud'),tl:R('timeline'),lv:R('levels'),right:R('top-right')};const ok=v=>v[0]>=0&&v[1]<=innerWidth&&v[3]<=innerHeight;return {all:Object.values(r).every(ok),search:r.search,hud:r.hud,tl:r.tl,levelsTop:r.lv[2],hudBottom:r.hud[3]}})()", "expect": { "all": true } },
+    { "type": "check", "label": "分享/图层按钮为图标态", "expr": "(()=>{const w=id=>Math.round(document.getElementById(id).getBoundingClientRect().width);return {share:w('share-btn'),layer:w('layer-btn'),hudBelowSearch:document.getElementById('hud').getBoundingClientRect().top>document.getElementById('search').getBoundingClientRect().bottom}})()", "expect": { "share": { "max": 44 }, "layer": { "max": 44 }, "hudBelowSearch": true } },
+    { "type": "check", "label": "点击日期按钮打开时间弹层（视口内）", "expr": "(()=>{document.getElementById('tl-date-btn').click();const p=document.getElementById('tl-pop'),b=p.getBoundingClientRect();return {open:p.classList.contains('open'),inside:b.left>=0&&b.right<=innerWidth&&b.top>=0&&b.bottom<=innerHeight}})()", "expect": { "open": true, "inside": true } },
+    { "type": "sleep", "ms": 500 },
+    { "type": "shot", "path": "mobile-390-timepop.png" },
+    { "type": "check", "label": "关闭按钮收起弹层", "expr": "(()=>{document.getElementById('tp-close').click();return document.getElementById('tl-pop').getAttribute('aria-hidden')})()", "expect": "true" },
+    { "type": "shot", "path": "mobile-390-surface.png" }
+  ]
+}

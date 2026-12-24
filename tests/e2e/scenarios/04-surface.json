@@ -1,0 +1,19 @@
+{
+  "name": "地表深链/信息卡/键盘导航/分享",
+  "url": "/?view=surface&elevation=1&lon=116.4&lat=39.9&zoom=45&tilt=0.35&heading=0.4&t=2026-12-24T04:00:00Z",
+  "width": 1440, "height": 900, "wait": 16000,
+  "steps": [
+    { "type": "check", "label": "深链还原经度/纬度/缩放/倾斜/朝向", "expr": "(()=>{const a=window.__solarApp,s=a.surf;return {lon:+s.lon.toFixed(3),lat:+s.lat.toFixed(3),zoom:s.zoom,tilt:+s.tilt.toFixed(3),heading:+s.heading.toFixed(3),blend:a.earthBlend}})()", "expect": { "lon": 116.4, "lat": 39.9, "zoom": 45, "tilt": 0.35, "heading": 0.4, "blend": 1 } },
+    { "type": "check", "label": "收起信息卡后出现“查看详情”恢复按钮", "expr": "(()=>{document.getElementById('ic-close').click();return 1})()", "expect": 1 },
+    { "type": "sleep", "ms": 500 },
+    { "type": "check", "label": "信息卡已关闭且显示恢复按钮", "expr": "(()=>{const c=document.getElementById('info-card');return {open:c.classList.contains('open'),restore:getComputedStyle(document.getElementById('ic-restore')).display!=='none'}})()", "expect": { "open": false, "restore": true } },
+    { "type": "key", "key": "Enter" },
+    { "type": "sleep", "ms": 500 },
+    { "type": "check", "label": "Enter 在地表模式重新展开信息卡", "expr": "document.getElementById('info-card').classList.contains('open')", "expect": true },
+    { "type": "eval", "label": "键盘导航起点", "expr": "(()=>{const s=window.__solarApp.surf;window.__nav0={lon:s.lon,lat:s.lat,tilt:s.tilt};window.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));window.dispatchEvent(new KeyboardEvent('keydown',{key:'e',bubbles:true}));return 1})()" },
+    { "type": "sleep", "ms": 2200 },
+    { "type": "check", "label": "方向键向左平移（经度减小）、E 增大倾斜，纬度不变", "expr": "(()=>{const a=window.__solarApp,s=a.surf;window.dispatchEvent(new KeyboardEvent('keyup',{key:'ArrowLeft',bubbles:true}));window.dispatchEvent(new KeyboardEvent('keyup',{key:'e',bubbles:true}));return {dlon:+(s.lon-window.__nav0.lon).toFixed(3),dlat:+(s.lat-window.__nav0.lat).toFixed(4),dtilt:+(s.tilt-window.__nav0.tilt).toFixed(3)}})()", "expect": { "dlon": { "max": -0.1 }, "dlat": 0, "dtilt": { "min": 0.05 } } },
+    { "type": "check", "label": "地表分享链接含 view=surface / lon / lat / zoom / tilt / 精确到秒的 UTC 时刻", "expr": "(async()=>{window.__solarApp.shareView();await new Promise(r=>setTimeout(r,700));const s=location.search;return {view:s.includes('view=surface'),lon:s.includes('lon='),lat:s.includes('lat=39.9'),zoom:s.includes('zoom=45'),tilt:s.includes('tilt='),t:s.includes('t=2026-12-24T04%3A00%3A00Z'),toast:document.getElementById('toast').textContent}})()", "expect": { "view": true, "lon": true, "lat": true, "zoom": true, "tilt": true, "t": true, "toast": "已复制当前视角链接" } },
+    { "type": "shot", "path": "surface-1440-tilted.png" }
+  ]
+}

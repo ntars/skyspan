@@ -1,0 +1,23 @@
+{
+  "name": "时间弹层/跳转/倒放/分享",
+  "url": "/?view=solar&t=2026-06-21T12:00:00Z",
+  "width": 1440, "height": 900, "wait": 15000,
+  "steps": [
+    { "type": "check", "label": "初始时刻与天体数量", "expr": "(()=>{const a=window.__solarApp;return {date:document.getElementById('tl-date').textContent.trim(),n:a.solar.bodies.size,playing:a.playing}})()", "expect": { "date": "2026-06-21  12:00 UTC", "n": { "min": 20 }, "playing": false } },
+    { "type": "key", "key": "j", "code": "KeyJ" },
+    { "type": "sleep", "ms": 500 },
+    { "type": "check", "label": "J 打开时间弹层并聚焦输入框，预填当前 UTC", "expr": "(()=>{const p=document.getElementById('tl-pop');return {aria:p.getAttribute('aria-hidden'),open:p.classList.contains('open'),val:document.getElementById('tl-jump').value,focus:document.activeElement.id}})()", "expect": { "aria": "false", "open": true, "val": "2026-06-21T12:00", "focus": "tl-jump" } },
+    { "type": "check", "label": "跳转到 2030-05-15 08:30 UTC 成功并关闭弹层", "expr": "(()=>{const j=document.getElementById('tl-jump');j.value='2030-05-15T08:30';j.dispatchEvent(new Event('input',{bubbles:true}));document.getElementById('tp-apply').click();const a=window.__solarApp;return {jd:+a.jd.toFixed(5),toast:document.getElementById('toast').textContent,aria:document.getElementById('tl-pop').getAttribute('aria-hidden')}})()", "expect": { "jd": 2462636.85417, "toast": "已跳转：2030-05-15 08:30 UTC", "aria": "true" } },
+    { "type": "sleep", "ms": 400 },
+    { "type": "check", "label": "时间轴日期同步更新", "expr": "document.getElementById('tl-date').textContent.trim()", "expect": "2030-05-15  08:30 UTC" },
+    { "type": "check", "label": "超出 2000–2100 范围拒绝并提示", "expr": "(()=>{const a=window.__solarApp;const b=a.jd;const ok=a.jumpToDate('1990-01-01T00:00');return {ok,same:Math.abs(a.jd-b)<1e-9,toast:document.getElementById('toast').textContent}})()", "expect": { "ok": false, "same": true, "toast": "时间范围：2000-01-01 至 2100-01-01 UTC" } },
+    { "type": "check", "label": "±1 天步进（-1 +1 +1 = +1 天）", "expr": "(()=>{const a=window.__solarApp;const b=a.jd;a.stepDays(-1);a.stepDays(1);a.stepDays(1);return {d:+(a.jd-b).toFixed(6),toast:document.getElementById('toast').textContent}})()", "expect": { "d": 1, "toast": "时间 +1 天" } },
+    { "type": "check", "label": "倒放：自动开始播放并按负向推进", "expr": "(()=>{const a=window.__solarApp;a.setReverse(true);window.__jdRev0=a.jd;return {rev:a.reverse,playing:a.playing,pressed:document.getElementById('tl-rev').getAttribute('aria-pressed')}})()", "expect": { "rev": true, "playing": true, "pressed": "true" } },
+    { "type": "sleep", "ms": 2500 },
+    { "type": "check", "label": "倒放 2.5s 后时刻回退", "expr": "(()=>{const a=window.__solarApp;const d=a.jd-window.__jdRev0;a.setReverse(false);a.setPlaying(false);return {d:+d.toFixed(4),rev:a.reverse,playing:a.playing}})()", "expect": { "d": { "max": -0.05 }, "rev": false, "playing": false } },
+    { "type": "check", "label": "分享链接包含时间/焦点/相机参数且写入地址栏", "expr": "(async()=>{window.__solarApp.shareView();await new Promise(r=>setTimeout(r,700));const s=location.search;return {t:s.includes('t='),focus:s.includes('focus=sun'),dist:s.includes('dist=2.20000e%2B13'),yaw:s.includes('yaw=0.55'),pitch:s.includes('pitch=0.45'),view:s.includes('view=solar'),toast:document.getElementById('toast').textContent}})()", "expect": { "t": true, "focus": true, "dist": true, "yaw": true, "pitch": true, "view": true, "toast": "已复制当前视角链接" } },
+    { "type": "key", "key": "u", "code": "KeyU" },
+    { "type": "sleep", "ms": 500 },
+    { "type": "check", "label": "U 快捷键同样触发分享", "expr": "document.getElementById('toast').textContent", "expect": "已复制当前视角链接" }
+  ]
+}

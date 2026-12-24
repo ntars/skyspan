@@ -1,0 +1,20 @@
+{
+  "name": "程序化着色器多天体编译与聚焦",
+  "url": "/?view=solar&t=2026-12-24T04:00:00Z",
+  "width": 1280, "height": 800, "wait": 15000,
+  "steps": [
+    { "type": "eval", "label": "focus jupiter", "expr": "(()=>{window.__solarApp.focus('jupiter');return 1})()" },
+    { "type": "sleep", "ms": 9000 },
+    { "type": "check", "label": "聚焦木星并显示信息卡", "expr": "(()=>{const a=window.__solarApp;return {focus:a.focusId,name:document.getElementById('ic-name').textContent}})()", "expect": { "focus": "jupiter", "name": "木星" } },
+    { "type": "eval", "label": "focus saturn", "expr": "(()=>{window.__solarApp.focus('saturn');return 1})()" },
+    { "type": "sleep", "ms": 9000 },
+    { "type": "check", "label": "聚焦土星（环着色器带本影/环缝）", "expr": "(()=>{const a=window.__solarApp;return {focus:a.focusId,name:document.getElementById('ic-name').textContent}})()", "expect": { "focus": "saturn", "name": "土星" } },
+    { "type": "eval", "label": "focus mars", "expr": "(()=>{window.__solarApp.focus('mars');return 1})()" },
+    { "type": "sleep", "ms": 8000 },
+    { "type": "check", "label": "聚焦火星", "expr": "document.getElementById('ic-name').textContent", "expect": "火星" },
+    { "type": "eval", "label": "focus earth", "expr": "(()=>{window.__solarApp.focus('earth');return 1})()" },
+    { "type": "sleep", "ms": 9000 },
+    { "type": "check", "label": "聚焦地球（昼夜两侧/云层/城市灯光）", "expr": "(()=>{const a=window.__solarApp;return {focus:a.focusId,name:document.getElementById('ic-name').textContent,blend:a.earthBlend,dist:a.cam.distance}})()", "expect": { "focus": "earth", "name": "地球", "blend": 0, "dist": { "min": 1e6 } } },
+    { "type": "shot", "path": "earth-1280-orbit.png" }
+  ]
+}

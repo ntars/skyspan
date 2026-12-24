@@ -1,0 +1,43 @@
+{
+  "name": "夜间地表与昼夜切换",
+  "url": "/?view=surface&elevation=1&lon=116.4&lat=39.9&zoom=45&t=2026-12-24T16:00:00Z",
+  "width": 1280,
+  "height": 800,
+  "wait": 16000,
+  "steps": [
+    {
+      "type": "check",
+      "label": "同一地点处于夜面（视太阳时≈23:45，太阳高度≈-73°）",
+      "expr": "(()=>{const g=document.getElementById('h-geo').textContent;const m=g.match(/视太阳时\\s+(\\d+):(\\d+)\\s*·\\s*☀\\s*(-?\\d+)°/);return m?{hh:+m[1],mm:+m[2],alt:+m[3]}:g})()",
+      "expect": {
+        "hh": 23,
+        "alt": {
+          "max": -60
+        }
+      }
+    },
+    {
+      "type": "check",
+      "label": "太阳下点已转到夜侧（正午经度≈-60.6°，赤纬≈-23.4°）且夜面图层重建",
+      "expr": "(()=>{const a=window.__solarApp,st=a.earth.solarState(a.jd);return {lonDeg:+(st.lonS*180/Math.PI).toFixed(1),sl:+st.sl.toFixed(3),dn:+(a.earth._dnJd-a.jd).toFixed(4)}})()",
+      "expect": {
+        "lonDeg": {
+          "approx": -60.6,
+          "tol": 2.0
+        },
+        "sl": {
+          "approx": -0.397,
+          "tol": 0.02
+        },
+        "dn": {
+          "approx": 0,
+          "tol": 0.02
+        }
+      }
+    },
+    {
+      "type": "shot",
+      "path": "night-1280-surface.png"
+    }
+  ]
+}

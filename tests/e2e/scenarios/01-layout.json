@@ -1,0 +1,91 @@
+{
+  "name": "桌面1280布局/地表/自适应",
+  "url": "/?view=surface&elevation=1&lon=116.4&lat=39.9&zoom=45&t=2026-12-24T04:00:00Z",
+  "width": 1280,
+  "height": 800,
+  "wait": 16000,
+  "steps": [
+    {
+      "type": "check",
+      "label": "无横向溢出",
+      "expr": "document.documentElement.scrollWidth - innerWidth",
+      "expect": 0
+    },
+    {
+      "type": "check",
+      "label": "搜索框与 HUD 不重叠（gap≥8px）",
+      "expr": "(()=>{const a=document.getElementById('search').getBoundingClientRect(),b=document.getElementById('hud').getBoundingClientRect();return Math.round(b.left-a.right)})()",
+      "expect": {
+        "min": 8
+      }
+    },
+    {
+      "type": "check",
+      "label": "顶部栏与信息卡不重叠",
+      "expr": "(()=>{const a=document.getElementById('hud').getBoundingClientRect(),b=document.getElementById('info-card').getBoundingClientRect();return Math.round(b.top-a.bottom)})()",
+      "expect": {
+        "min": 4
+      }
+    },
+    {
+      "type": "check",
+      "label": "画布可聚焦且带说明",
+      "expr": "(()=>{const c=document.getElementById('scene');return {tabindex:c.getAttribute('tabindex'),label:(c.getAttribute('aria-label')||'').length>=6}})()",
+      "expect": {
+        "tabindex": "0",
+        "label": true
+      }
+    },
+    {
+      "type": "check",
+      "label": "自适应渲染分辨率在 0.6–1 之间",
+      "expr": "window.__solarApp._renderScale",
+      "expect": {
+        "min": 0.59,
+        "max": 1
+      }
+    },
+    {
+      "type": "check",
+      "label": "地表深链就绪且高程图层开启",
+      "expr": "(()=>{const a=window.__solarApp;return {blend:a.earthBlend,zoom:a.surf.zoom,elev:a.layers.get('elevation'),geo:document.getElementById('h-geo').textContent.includes('视太阳时')}})()",
+      "expect": {
+        "blend": 1,
+        "zoom": 45,
+        "elev": true,
+        "geo": true
+      }
+    },
+    {
+      "type": "check",
+      "label": "太阳下点自洽（12-24 04:00Z 正午经度≈119.4°E，赤纬≈-23.4°）",
+      "expr": "(()=>{const a=window.__solarApp,st=a.earth.solarState(a.jd);return {lonDeg:+(st.lonS*180/Math.PI).toFixed(2),sl:+st.sl.toFixed(3)}})()",
+      "expect": {
+        "lonDeg": {
+          "approx": 119.4,
+          "tol": 2.0
+        },
+        "sl": {
+          "approx": -0.397,
+          "tol": 0.02
+        }
+      }
+    },
+    {
+      "type": "check",
+      "label": "昼夜世界图层已按当前时刻生成",
+      "expr": "(()=>{const a=window.__solarApp;return Math.abs(a.earth._dnJd-a.jd)<0.02})()",
+      "expect": true
+    },
+    {
+      "type": "check",
+      "label": "高程补丁由 Worker 计算（未降级）",
+      "expr": "(()=>{const a=window.__solarApp;a.earth.stepPatch(7);return a.earth._workerBroken})()",
+      "expect": false
+    },
+    {
+      "type": "shot",
+      "path": "layout-1280-surface.png"
+    }
+  ]
+}
