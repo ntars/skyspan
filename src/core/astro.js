@@ -28,7 +28,8 @@ export function julianDate(date) {
 
 /** 儒略日 -> 日期 */
 export function dateFromJD(jd) {
-  return new Date((jd - 2440587.5) * 86400000);
+  // 四舍五入到整秒，避免浮点误差把 08:30:00 显示成 08:29:59
+  return new Date(Math.round((jd - 2440587.5) * 86400000));
 }
 
 /** 从 J2000 起算的儒略世纪数 */
