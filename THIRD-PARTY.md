@@ -23,7 +23,7 @@
 | 卫星轨道与物理参数 | NASA/JPL 公开卫星数据（近似） | 公共领域 | 数值常量，内嵌 |
 | 亮星位置/星等/颜色 | Yale Bright Star Catalogue, 5th Revised Ed.（BSC5，9096 颗恒星，经公开 JSON 整理） | 公有领域 / 学术引用 | 数值常量，内嵌于 `src/data/star_data.js`，运行期解码为 Float32Array |
 | 海岸线轮廓 | Natural Earth 1:10m `ne_10m_land`（构建期直接解析原始 Shapefile 全精度坐标，量化 0.001° 并按 ±360° 展开经度） | Public Domain（naturalearthdata.com） | base64 + zigzag-delta 编码常量，内嵌于 `src/data/coastline_data.js`，运行期解码为 `{ outer, holes }` 多边形 |
-| 全球高程/水深 | Mapzen / AWS Open Data Terrain Tiles v1.1（z6 terrarium 瓦片 4096 张，底层含 SRTM、ASTER GDEM、ETOPO1、GEBCO 等公开数据，经拼接重采样为 0.1°×0.1° 格心格网 3600×1800）；\|lat\|>85° 极区由 NOAA ETOPO1 0.25° 格网补齐 | Terrain Tiles 数据为公开数据汇编（主要为公有领域/CC0 源与 OpenStreetMap 派生数据，详见 https://registry.opendata.aws/terrain-tiles/ 及 Mapzen Terrain Tiles 文档）；ETOPO1 为 Public Domain（NOAA NGDC） | 5 m 量化 base64 + zigzag-delta varint 编码常量，内嵌于 `src/data/elevation.js`（约 9.25 MB），运行期解码为 `Int16Array` 后做 Catmull-Rom 双三次插值 |
+| 全球高程/水深 | Mapzen / AWS Open Data Terrain Tiles v1.1（z6 terrarium 瓦片 4096 张，底层含 SRTM、ASTER GDEM、ETOPO1、GEBCO 等公开数据，经拼接重采样为 0.1°×0.1° 格心格网 3600×1800）；\|lat\|>85° 极区由 NOAA ETOPO1 0.25° 格网补齐 | Terrain Tiles 数据为公开数据汇编（主要为公有领域/CC0 源与 OpenStreetMap 派生数据，详见 https://registry.opendata.aws/terrain-tiles/ 及 Mapzen Terrain Tiles 文档）；ETOPO1 为 Public Domain（NOAA NGDC） | 5 m 量化 zigzag-delta varint 二进制文件 `public/data/elevation.bin`（6.93 MB，gzip ≈5.1 MB），由 `src/core/elevationLoader.js` 异步加载并经 `elevationWorker.js` 解码为 `Int16Array`，运行期做 Catmull-Rom 双三次插值；补丁 Worker 独立解码同一文件 |
 | 内陆湖泊轮廓 | Natural Earth 1:10m `ne_10m_lakes`（scalerank ≤ 8，986 个湖面、约 141,626 个顶点、130 个湖中岛洞） | Public Domain（naturalearthdata.com） | base64 + zigzag-delta 编码常量，内嵌于 `src/data/lake_data.js` |
 | 河流水系 | Natural Earth 1:10m `ne_10m_rivers_lake_centerlines`（scalerank ≤ 8，1556 条、约 221,860 个顶点） | Public Domain（naturalearthdata.com） | base64 + zigzag-delta 编码常量，内嵌于 `src/data/river_data.js` |
 | 冰川与冰盖 | Natural Earth 1:10m `ne_10m_glaciated_areas` + `ne_10m_antarctic_ice_shelves_polys`（2057 个冰面、约 168,644 个顶点、723 个冰原岛峰洞，区分冰川/冰盖与浮冰架） | Public Domain（naturalearthdata.com） | base64 + zigzag-delta 编码常量，内嵌于 `src/data/ice_data.js` |
@@ -39,7 +39,7 @@
 ### 数据编码说明
 
 - `coastline_data.js`：Natural Earth 1:10m `ne_10m_land` 原始 Shapefile 陆地面状要素，共 6835 个多边形、约 439,337 个顶点（含 3 个内海/湖泊洞）；坐标量化步长 0.001°（约 111 m），差值经 zigzag-delta + 7-bit varint 后 base64 编码（约 1.20 MB）。跨 180° 经线的多边形在编码阶段按 ±360° 展开，绘制时仅对越界多边形补绘环绕副本。
-- `elevation.js`：由 Mapzen/AWS Terrain Tiles v1.1 z6 terrarium 瓦片（4×4 拼成 16384² 后重采样）生成 0.1°×0.1° 格心格网 3600×1800（`lat=-89.95+i·0.1, lon=-179.95+j·0.1`），`|lat|>85°` 由 ETOPO1 0.25° 补齐；高程范围 -10635 m ～ 7000 m，5 m 量化，zigzag-delta + varint 后 base64 编码（约 9.25 MB），运行期解码为 `Int16Array`。
+- `elevation.js`：由 Mapzen/AWS Terrain Tiles v1.1 z6 terrarium 瓦片（4×4 拼成 16384² 后重采样）生成 0.1°×0.1° 格心格网 3600×1800（`lat=-89.95+i·0.1, lon=-179.95+j·0.1`），`|lat|>85°` 由 ETOPO1 0.25° 补齐；高程范围 -10635 m ～ 7000 m，5 m 量化，zigzag-delta + varint 编码为 `public/data/elevation.bin`（6.93 MB），运行期由 Worker 解码为 `Int16Array`（不再内嵌进 JS 主包）。
 - `lake_data.js`：Natural Earth 1:10m 主要湖泊（scalerank ≤ 8），986 个湖面、约 141,626 个顶点、130 个岛洞，0.001° 量化，与海岸线同格式编码（环按方向区分外环/洞）。
 - `river_data.js`：Natural Earth 1:10m 河流中心线（scalerank ≤ 8，排除 Lake Centerline），1556 条、约 221,860 个顶点，0.001° 量化，差值经 zigzag-delta + 7-bit varint 后 base64 编码（约 608 KB）。
 - `ice_data.js`：Natural Earth 1:10m 冰川/冰盖与南极浮冰架，2057 个冰面、约 168,644 个顶点、723 个岛峰洞，0.001° 量化，与湖泊同格式编码；每个冰面首字节标记类型（0 = 冰川/冰盖，1 = 浮冰架，约 466 KB）。
@@ -53,8 +53,8 @@
 ## 3. 素材说明
 
 - `public/icons/icon.svg`：本项目自制矢量图标。
-- 无外部图片、贴图、字体、音频、3D 模型文件（海岸线、湖泊与河流轮廓、冰川与冰盖、城市建成区、公路网、高程、星表、城市灯光数据均在构建期内嵌为代码常量，运行期零外部请求）。
-- 星空、行星表面、太阳等离子体、行星环、地球 3D 纹理与近地球面细节均由代码实时生成（地球纹理与球面地表纹理由内嵌真实海岸线、湖泊、河流、冰川、建成区、公路与真实高程在运行期绘制，夜面城市灯光与云层为程序化生成）。
+- 无外部图片、贴图、字体、音频、3D 模型文件（海岸线、湖泊与河流轮廓、冰川与冰盖、城市建成区、公路网、星表与城市灯光数据以代码常量内嵌；0.1° 高程为随站点发布的本地数据文件 `public/data/elevation.bin`，运行期无第三方请求）。
+- 星空、行星表面、太阳等离子体、行星环、地球 3D 纹理与近地球面细节均由代码实时生成（地球纹理与球面地表纹理由内嵌真实海岸线、湖泊、河流、冰川、建成区、公路与真实高程在运行期绘制，夜面城市灯光、昼夜三层过渡与云层为程序化生成；行星、太阳、光环与星空面貌均由 GLSL 着色器实时计算）。
 
 ## 4. 商标
 
